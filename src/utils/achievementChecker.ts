@@ -510,22 +510,42 @@ export const computeAchievementState = (
   return { badges, xpAchievementInstances, countsById };
 };
 
-export const computeAchievementXpByMatch = (
+export interface AchievementXpEntry {
+  id: RewardAchievementId;
+  title: string;
+  xp: number;
+}
+
+export interface AchievementXpByMatch {
+  xpByMatchId: Map<string, number>;
+  breakdownByMatchId: Map<string, AchievementXpEntry[]>;
+}
+
+export const computeAchievementXpByMatchWithBreakdown = (
   userId: string,
   matches: AchievementMatchInput[],
   statsByMatch: Map<string, AchievementStatLine>,
   options?: ComputeAchievementOptions
-): Map<string, number> => {
+): AchievementXpByMatch => {
   const normalizedUserId = normalizeId(userId);
   const bySeason: Record<string, Array<{ matchId: string; summary: MatchSummary }>> = {};
   const providedSeasonTotals = options?.totalMatchesBySeason;
   const providedLeagueTotals = options?.totalMatchesByLeague;
   const totalMatchesBySeason: Record<string, number> = providedSeasonTotals ? { ...providedSeasonTotals } : {};
   const xpByMatchId = new Map<string, number>();
+  const breakdownByMatchId = new Map<string, AchievementXpEntry[]>();
 
-  const addMatchXp = (matchId: string, amount: number) => {
+  // Achievement XP is a lump sum unlocked by a streak / season milestone, so it
+  // is attributed in full to the single match that completes it. Keep the
+  // breakdown (which achievement, how much) alongside the total, otherwise a
+  // bar/tooltip that only shows the summed total looks like one match awarded
+  // e.g. 400 XP on its own (see FNF Season 6 / 444 XP report).
+  const addMatchXp = (matchId: string, amount: number, achievementId: RewardAchievementId) => {
     if (!matchId || !amount) return;
     xpByMatchId.set(matchId, (xpByMatchId.get(matchId) || 0) + amount);
+    const entries = breakdownByMatchId.get(matchId) || [];
+    entries.push({ id: achievementId, title: REWARD_TITLE[achievementId], xp: amount });
+    breakdownByMatchId.set(matchId, entries);
   };
 
   const sortedMatches = [...matches]
@@ -599,7 +619,7 @@ export const computeAchievementXpByMatch = (
       if (m.goals > 0) {
         goalStreak += 1;
         if (goalStreak === 5) {
-          addMatchXp(matchId, XP_BY_ID.scoring_10_consecutive || 0);
+          addMatchXp(matchId, XP_BY_ID.scoring_10_consecutive || 0, 'scoring_10_consecutive');
           goalStreak = 0;
         }
       } else {
@@ -609,7 +629,7 @@ export const computeAchievementXpByMatch = (
       if (m.assists > 0) {
         assistStreak += 1;
         if (assistStreak === 5) {
-          addMatchXp(matchId, XP_BY_ID.assist_10_consecutive || 0);
+          addMatchXp(matchId, XP_BY_ID.assist_10_consecutive || 0, 'assist_10_consecutive');
           assistStreak = 0;
         }
       } else {
@@ -622,7 +642,7 @@ export const computeAchievementXpByMatch = (
       const windowSum = hatTrickWindow.reduce((sum, entry) => sum + entry.hatTricks, 0);
       if (windowSum >= 3) {
         const newAwards = Math.floor(windowSum / 3);
-        addMatchXp(matchId, newAwards * (XP_BY_ID.hat_trick_3_matches || 0));
+        addMatchXp(matchId, newAwards * (XP_BY_ID.hat_trick_3_matches || 0), 'hat_trick_3_matches');
         let toConsume = newAwards * 3;
         for (const entry of hatTrickWindow) {
           if (toConsume <= 0) break;
@@ -635,28 +655,28 @@ export const computeAchievementXpByMatch = (
 
       if (m.isCaptainWin) {
         captainWinCount += 1;
-        if (captainWinCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.captain_5_wins || 0);
+        if (captainWinCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.captain_5_wins || 0, 'captain_5_wins');
       }
 
       if (m.hasXFactorPick) {
         xFactorCount += 1;
-        if (xFactorCount % 5 === 0) addMatchXp(matchId, XP_BY_ID.captain_performance_3 || 0);
+        if (xFactorCount % 5 === 0) addMatchXp(matchId, XP_BY_ID.captain_performance_3 || 0, 'captain_performance_3');
       }
 
       if (m.wonMotmAward) {
         motmCount += 1;
-        if (motmCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.motm_4_consecutive || 0);
+        if (motmCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.motm_4_consecutive || 0, 'motm_4_consecutive');
       }
 
       if (m.cleanSheetTeam) {
         cleanSheetCount += 1;
-        if (cleanSheetCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.clean_sheet_5_wins || 0);
+        if (cleanSheetCount % 3 === 0) addMatchXp(matchId, XP_BY_ID.clean_sheet_5_wins || 0, 'clean_sheet_5_wins');
       }
 
       if (m.result === 'W') {
         winStreak += 1;
         if (winStreak === 10) {
-          addMatchXp(matchId, XP_BY_ID.consecutive_10_victories || 0);
+          addMatchXp(matchId, XP_BY_ID.consecutive_10_victories || 0, 'consecutive_10_victories');
           winStreak = 0;
         }
       } else {
@@ -673,9 +693,17 @@ export const computeAchievementXpByMatch = (
       0;
 
     if (totalMatchesInSeason >= 10 && entries.length > 0 && entries.length / totalMatchesInSeason >= 0.9) {
-      addMatchXp(entries[entries.length - 1].matchId, XP_BY_ID.top_spot_10_matches || 0);
+      addMatchXp(entries[entries.length - 1].matchId, XP_BY_ID.top_spot_10_matches || 0, 'top_spot_10_matches');
     }
   }
 
-  return xpByMatchId;
+  return { xpByMatchId, breakdownByMatchId };
 };
+
+export const computeAchievementXpByMatch = (
+  userId: string,
+  matches: AchievementMatchInput[],
+  statsByMatch: Map<string, AchievementStatLine>,
+  options?: ComputeAchievementOptions
+): Map<string, number> =>
+  computeAchievementXpByMatchWithBreakdown(userId, matches, statsByMatch, options).xpByMatchId;

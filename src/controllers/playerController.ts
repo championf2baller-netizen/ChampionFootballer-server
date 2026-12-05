@@ -4,7 +4,7 @@ import { Op, QueryTypes } from 'sequelize';
 import cache from '../utils/cache';
 import sequelize from '../config/database';
 import { registeredUserWhere } from '../utils/playerIdentity';
-import { computeAchievementXpByMatch, toAchievementMatchInput } from '../utils/achievementChecker';
+import { computeAchievementXpByMatchWithBreakdown, toAchievementMatchInput } from '../utils/achievementChecker';
 
 const { User: UserModel, Match: MatchModel, MatchStatistics, League: LeagueModel, Vote } = models;
 
@@ -678,7 +678,7 @@ export const getPlayerProfile = async (ctx: Context) => {
         });
       });
 
-    const achievementXpByMatch = computeAchievementXpByMatch(
+    const { xpByMatchId: achievementXpByMatch, breakdownByMatchId: achievementXpBreakdownByMatch } = computeAchievementXpByMatchWithBreakdown(
       String(id),
       achievementMatchInputs,
       achStatsMap,
@@ -825,6 +825,7 @@ export const getPlayerProfile = async (ctx: Context) => {
           rating: stat.rating || 0,
           xpAwarded: Number(stat.xpAwarded || 0),
           achievementXp: Number(achievementXpByMatch.get(String(match.id).trim().toLowerCase()) || 0),
+          achievementXpBreakdown: (achievementXpBreakdownByMatch.get(String(match.id).trim().toLowerCase()) || []).map((e) => ({ id: e.id, title: e.title, xp: e.xp })),
           result,
           teamGoals,
           opponentGoals: oppGoals,
