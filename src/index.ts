@@ -325,7 +325,7 @@ app.use(async (ctx, next) => {
       ctx.response.status = 400;
       ctx.response.body = {
         success: false,
-        message: 'Image is too large. Please upload an image under 5MB.',
+        message: 'Image is too large. Please upload an image under 15MB.',
       };
       return;
     }
@@ -335,7 +335,7 @@ app.use(async (ctx, next) => {
         success: false,
         message: uploadErr.code === 'LIMIT_UNEXPECTED_FILE'
           ? 'Unexpected file. Please upload a single image.'
-          : 'Upload failed. Please choose a valid image under 5MB and try again.',
+          : 'Upload failed. Please choose a valid image under 15MB and try again.',
       };
       return;
     }
