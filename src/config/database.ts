@@ -269,6 +269,20 @@ async function ensureMatchDeletedColumn(): Promise<void> {
   }
 }
 
+async function ensureStatsSubmittedAtColumn(): Promise<void> {
+  try {
+    const [results] = await sequelize.query(
+      `SELECT column_name FROM information_schema.columns WHERE table_name = 'match_statistics' AND column_name = 'stats_submitted_at'`
+    );
+    if (!Array.isArray(results) || results.length === 0) {
+      await sequelize.query(`ALTER TABLE "match_statistics" ADD COLUMN "stats_submitted_at" TIMESTAMP`);
+      console.log('✅ Added "stats_submitted_at" column to match_statistics table');
+    }
+  } catch (err) {
+    console.warn('⚠️ ensureStatsSubmittedAtColumn skipped:', (err as any).message);
+  }
+}
+
 async function ensureLeagueLastActiveSeasonIdColumn(): Promise<void> {
   try {
     const [results] = await sequelize.query(
@@ -396,6 +410,7 @@ export async function initializeDatabase() {
     await ensureSeasonDeletedColumn();
     await ensureSeasonInviteCodeColumn();
     await ensureMatchDeletedColumn();
+    await ensureStatsSubmittedAtColumn();
     await ensureLeagueLastActiveSeasonIdColumn();
     await ensureSeasonNumberUniqueIndex();
     await ensureLeaguePlayerRanksTable();
@@ -521,6 +536,7 @@ export async function initializeDatabase() {
       await ensureSeasonDeletedColumn();
       await ensureSeasonInviteCodeColumn();
       await ensureMatchDeletedColumn();
+      await ensureStatsSubmittedAtColumn();
       await ensureSeasonNumberUniqueIndex();
       console.log('âœ… DB ready');
     } else {
