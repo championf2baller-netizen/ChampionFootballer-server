@@ -1030,6 +1030,27 @@ router.get('/:id/trophies', required, async (ctx) => {
       return seasonRow?.updatedAt || seasonRow?.createdAt || leagueRow?.createdAt || null;
     };
 
+    // The date an award was actually achieved is the date the season was
+    // decided — the last match played in that season. Stored snapshot
+    // awardedAt values were stamped with the moment the snapshot was first
+    // written, which made every historical award show the same month
+    // (e.g. all awards showing "Nov 2026"). Always prefer the season's
+    // last match date over the stored snapshot date.
+    const getSeasonAwardDate = (seasonMatches: any[]): string | null => {
+      let bestMs = -Infinity;
+      let bestIso: string | null = null;
+      (seasonMatches || []).forEach((m: any) => {
+        const raw = m?.date ?? m?.createdAt;
+        if (!raw) return;
+        const ms = new Date(raw).getTime();
+        if (Number.isFinite(ms) && ms > bestMs) {
+          bestMs = ms;
+          bestIso = new Date(ms).toISOString();
+        }
+      });
+      return bestIso;
+    };
+
     const addTrophyAward = (
       rawTitle: unknown,
       award: { leagueId: string; leagueName: string; seasonId?: string; seasonName?: string; awardedAt?: string | null }
@@ -1044,7 +1065,7 @@ router.get('/:id/trophies', required, async (ctx) => {
       if (!duplicate) trophyMap[title].push(award);
     };
 
-    const addSnapshotAward = (rawTitle: unknown, entry: any, leagueRow: any, seasonRow: any, seasonId?: string, seasonName?: string) => {
+    const addSnapshotAward = (rawTitle: unknown, entry: any, leagueRow: any, seasonRow: any, seasonId?: string, seasonName?: string, seasonMatches?: any[]) => {
       const winnerId = getSnapshotWinnerId(entry);
       if (!winnerId || String(winnerId) !== String(playerId)) return;
       addTrophyAward(rawTitle, {
@@ -1052,7 +1073,7 @@ router.get('/:id/trophies', required, async (ctx) => {
         leagueName: leagueRow.name,
         seasonId,
         seasonName,
-        awardedAt: getSnapshotAwardedAt(entry, seasonRow, leagueRow),
+        awardedAt: getSeasonAwardDate(seasonMatches || []) || getSnapshotAwardedAt(entry, seasonRow, leagueRow),
       });
     };
 
@@ -1145,7 +1166,9 @@ router.get('/:id/trophies', required, async (ctx) => {
             nextSnapshot[w.title] = {
               winnerId: w.winnerId ? String(w.winnerId) : null,
               winner: w.winnerId ? winnerName : 'TBC',
-              awardedAt: w.winnerId ? nowIso : null,
+              // Store the date the award was achieved (season's last match),
+              // not the moment this snapshot happens to be written.
+              awardedAt: w.winnerId ? (awardedAt || nowIso) : null,
               updatedAt: w.winnerId ? nowIso : null,
             };
           });
@@ -1163,13 +1186,13 @@ router.get('/:id/trophies', required, async (ctx) => {
         const season = seasons.find((s: any) => String(s.id) === selectedSeasonId);
         const seasonName = season?.name || `Season ${season?.seasonNumber || '?'}`;
         if (season) {
+          const seasonMatches = getMatchesForSeason(season, true);
           const snapshot = getParsedSnapshot(season, l.members || []);
           if (snapshot) {
             Object.entries(snapshot).forEach(([title, entry]: [string, any]) => {
-              addSnapshotAward(title, entry, l, season, selectedSeasonId, seasonName);
+              addSnapshotAward(title, entry, l, season, selectedSeasonId, seasonName, seasonMatches);
             });
           } else {
-            const seasonMatches = getMatchesForSeason(season, true);
             if (isSeasonCompletedForTrophies(season, seasonMatches, l)) {
               processMatches(seasonMatches, selectedSeasonId, seasonName, season);
             }
@@ -1180,13 +1203,13 @@ router.get('/:id/trophies', required, async (ctx) => {
         seasons.forEach((season: any) => {
           const sid = String(season.id);
           const sName = season.name || `Season ${season.seasonNumber || '?'}`;
+          const seasonMatches = getMatchesForSeason(season);
           const snapshot = getParsedSnapshot(season, l.members || []);
           if (snapshot) {
             Object.entries(snapshot).forEach(([title, entry]: [string, any]) => {
-              addSnapshotAward(title, entry, l, season, sid, sName);
+              addSnapshotAward(title, entry, l, season, sid, sName, seasonMatches);
             });
           } else {
-            const seasonMatches = getMatchesForSeason(season);
             if (seasonMatches.length > 0 && isSeasonCompletedForTrophies(season, seasonMatches, l)) {
               processMatches(seasonMatches, sid, sName, season);
             }
