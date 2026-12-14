@@ -34,6 +34,7 @@ import socialRoutes from './routes/auth/social';
 import cacheMiddleware from './middleware/memoryCache';
 import compressionMiddleware from './middleware/compression';
 import { startMatchEndScheduler } from './services/matchScheduler';
+import { initInAppNotificationPushHook } from './services/pushNotifications';
 import { startDbEventBridge } from './services/dbEvents';
 import { IS_PRODUCTION, NODE_ENV } from './config/env';
 
@@ -557,6 +558,13 @@ initializeDatabase().then(async () => {
     console.log('🔗 Social routes:');
     console.log(`   Google: http://localhost:${PORT}/auth/google`);
     console.log(`   Facebook: http://localhost:${PORT}/auth/facebook`);
+
+    // Mirror every in-app (Alerts) notification to a mobile push
+    try {
+      initInAppNotificationPushHook();
+    } catch (hookErr) {
+      console.error('❌ Failed to register in-app notification push hook:', hookErr);
+    }
 
     // Start the match end notification scheduler
     try {
