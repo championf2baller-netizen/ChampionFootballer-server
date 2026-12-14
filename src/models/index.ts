@@ -9,6 +9,9 @@ import Session from './Session';
 import Vote from './Vote';
 import MatchGuest from './MatchGuest';
 import Notification from './Notification';
+import { DeviceToken } from './DeviceToken';
+import { NotificationPreference } from './NotificationPreference';
+import { PushNotificationLog } from './PushNotificationLog';
 import { MatchPlayerLayout } from './MatchPlayerLayout';
 import StaticContent from './StaticContent';
 import { realtime } from '../services/realtime';
@@ -18,13 +21,16 @@ import cache from '../utils/cache';
 // Initialize models that need it
 MatchAvailability.initModel(sequelize);
 Notification.initModel(sequelize);
+DeviceToken.initModel(sequelize);
+NotificationPreference.initModel(sequelize);
+PushNotificationLog.initModel(sequelize);
 
 
 // Guests per match
 Match.hasMany(MatchGuest, { as: 'guestPlayers', foreignKey: 'matchId', onDelete: 'CASCADE' });
 MatchGuest.belongsTo(Match, { as: 'match', foreignKey: 'matchId' });
 
-const models = { User, League, Match, Season, MatchGuest, MatchStatistics, Session, Vote, MatchAvailability, Notification, MatchPlayerLayout, StaticContent };
+const models = { User, League, Match, Season, MatchGuest, MatchStatistics, Session, Vote, MatchAvailability, Notification, MatchPlayerLayout, StaticContent, DeviceToken, NotificationPreference, PushNotificationLog };
 
 // MINIMAL associations to avoid conflicts
 Match.hasMany(MatchAvailability, { as: 'availabilityRecords', foreignKey: 'match_id' });
@@ -39,7 +45,7 @@ Object.values(models).forEach((model: any) => {
 });
 
 export default models;
-export { User, League, Match, Season, MatchGuest, MatchStatistics, Session, Vote, MatchAvailability, Notification, MatchPlayerLayout, StaticContent };
+export { User, League, Match, Season, MatchGuest, MatchStatistics, Session, Vote, MatchAvailability, Notification, MatchPlayerLayout, StaticContent, DeviceToken, NotificationPreference, PushNotificationLog };
 
 // Helper to clear player-related caches
 const clearPlayerCaches = () => {
