@@ -11,6 +11,7 @@ import Season from '../models/Season';
 import { checkAndCompleteLeagueAfterMatch, isLeagueLocked, invalidateLeagueCompletionCache } from '../utils/leagueCompletion';
 import { calculateAndAwardXPAchievements } from '../utils/xpAchievementsEngine';
 import { calculateAndSaveLeaguePlayerRanks } from '../services/leagueRankService';
+import { notifyStatsReminder } from '../services/pushNotifications';
 
 const { Match, Vote, User, MatchStatistics, League, MatchGuest, MatchAvailability } = models;
 
@@ -1384,11 +1385,20 @@ export const updateMatchGoals = async (ctx: Context) => {
     if (typeof awayTeamGoals === 'number') updateData.awayTeamGoals = awayTeamGoals;
 
     // Admin-submitted results are published immediately — no captain confirmation required
+    const wasAlreadyPublished = match.status === 'RESULT_PUBLISHED';
     updateData.status = 'RESULT_PUBLISHED';
     updateData.resultPublishedAt = new Date();
 
     await match.update(updateData);
     console.log(`✅ Admin published result for match ${matchId} — status set to RESULT_PUBLISHED`);
+
+    // Push: first stats/votes reminder to players who haven't submitted yet.
+    // Fire-and-forget — never block or fail the score upload.
+    if (!wasAlreadyPublished) {
+      void notifyStatsReminder(match as any, 1).catch((err) =>
+        console.error('Stats reminder push failed after score upload:', err)
+      );
+    }
 
     try {
       await recalculateMatchXPForCurrentState(matchId);
@@ -1610,12 +1620,20 @@ export const confirmMatchResult = async (ctx: Context) => {
     console.log(`   bothConfirmed: ${bothConfirmed}`);
 
     if (bothConfirmed) {
+      const wasAlreadyPublished = match.status === 'RESULT_PUBLISHED';
       // Update match status to RESULT_PUBLISHED
       await match.update({
         status: 'RESULT_PUBLISHED',
         resultPublishedAt: new Date()
       });
       console.log(`🎉 Both captains confirmed - Match ${matchId} status updated to RESULT_PUBLISHED`);
+
+      // Push: first stats/votes reminder to players who haven't submitted yet.
+      if (!wasAlreadyPublished) {
+        void notifyStatsReminder(match as any, 1).catch((err) =>
+          console.error('Stats reminder push failed after result confirmation:', err)
+        );
+      }
 
       // NOTE: XP is now awarded IMMEDIATELY when stats are submitted (in submitMatchStats)
       // NO MORE XP awarding here to prevent DOUBLE XP
@@ -1938,6 +1956,20 @@ If you believe the score is incorrect, please contact the League Admin.`;
       console.log(`📊 Updating stats for user ${userId}:`, updateData);
 
       await statRecord.update(updateData);
+
+      // Mark the player's own submission so stats reminders stop for them.
+      // (A match_statistics row alone doesn't mean submitted — XP recalc
+      // creates zero rows for everyone when the score is uploaded.)
+      if (String(userId) === String(currentUserId)) {
+        try {
+          await sequelize.query(
+            `UPDATE match_statistics SET stats_submitted_at = NOW() WHERE match_id = :matchId AND user_id = :userId`,
+            { replacements: { matchId, userId } }
+          );
+        } catch (submittedErr) {
+          console.error('Failed to set stats_submitted_at:', submittedErr);
+        }
+      }
 
       // Verify stats were saved correctly
       const verifyStats = await MatchStatistics.findOne({
