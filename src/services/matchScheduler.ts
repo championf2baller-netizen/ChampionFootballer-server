@@ -2,6 +2,7 @@ import { Op, QueryTypes } from 'sequelize';
 import sequelize from '../config/database';
 import Match from '../models/Match';
 import Notification from '../models/Notification';
+import { notifyMatchReminder, notifyStatsReminder } from './pushNotifications';
 
 // Track which matches have already been notified to avoid duplicate notifications
 const notifiedMatches = new Set<string>();
@@ -211,18 +212,110 @@ export async function checkEndedMatches() {
 }
 
 /**
+ * Push reminders 24h and 1h before kickoff.
+ * Windows are ±10 minutes around the target so the 60s loop always
+ * catches a match even after a restart; the push log dedupe key
+ * (which includes kickoff time) prevents repeats and re-arms the
+ * reminder if the match is rescheduled. Cancelled matches are
+ * archived/deleted in this system, so those are excluded.
+ */
+export async function checkMatchReminders() {
+  const now = Date.now();
+  const HOUR = 60 * 60 * 1000;
+  const WINDOW = 10 * 60 * 1000;
+
+  const windows: Array<{ kind: '24h' | '1h'; from: Date; to: Date }> = [
+    { kind: '24h', from: new Date(now + 24 * HOUR - WINDOW), to: new Date(now + 24 * HOUR + WINDOW) },
+    { kind: '1h', from: new Date(now + HOUR - WINDOW), to: new Date(now + HOUR + WINDOW) },
+  ];
+
+  for (const { kind, from, to } of windows) {
+    try {
+      const matches = await withDbReconnectRetry(`load ${kind} match reminders`, () =>
+        Match.findAll({
+          where: {
+            status: 'SCHEDULED',
+            archived: false,
+            deleted: false,
+            start: { [Op.between]: [from, to] },
+          },
+          attributes: ['id', 'leagueId', 'homeTeamName', 'awayTeamName', 'location', 'start', 'end', 'status', 'archived', 'deleted'],
+        })
+      );
+
+      for (const match of matches) {
+        await notifyMatchReminder(match as any, kind);
+      }
+    } catch (error) {
+      console.error(`[Scheduler] Error in ${kind} match reminders:`, error);
+    }
+  }
+}
+
+/**
+ * Second stats/votes reminder: 24h after the match ended, to players
+ * who still have not submitted. Limited to results published in the
+ * last 7 days so deploying this does not blast reminders for ancient
+ * matches. Dedupe in the push log makes each reminder one-time.
+ */
+export async function checkStatsReminders() {
+  try {
+    const now = Date.now();
+    const DAY = 24 * 60 * 60 * 1000;
+
+    const matches = await withDbReconnectRetry('load stats reminder matches', () =>
+      Match.findAll({
+        where: {
+          status: 'RESULT_PUBLISHED',
+          archived: false,
+          deleted: false,
+          end: { [Op.lte]: new Date(now - DAY) },
+          resultPublishedAt: { [Op.gte]: new Date(now - 7 * DAY) },
+        },
+        attributes: ['id', 'leagueId', 'homeTeamName', 'awayTeamName', 'location', 'start', 'end', 'status', 'archived', 'deleted'],
+      })
+    );
+
+    for (const match of matches) {
+      await notifyStatsReminder(match as any, 2);
+    }
+  } catch (error) {
+    console.error('[Scheduler] Error in stats reminders:', error);
+  }
+}
+
+/**
  * Start the match end notification scheduler
  * Checks every minute for matches that have ended
  */
 export function startMatchEndScheduler() {
   console.log('Starting Match End Notification Scheduler...');
 
+  const runTick = async () => {
+    // Each job is isolated: one failing must not stop the others.
+    try {
+      await checkEndedMatches();
+    } catch (error) {
+      console.error('[Scheduler] checkEndedMatches tick failed:', error);
+    }
+    try {
+      await checkMatchReminders();
+    } catch (error) {
+      console.error('[Scheduler] checkMatchReminders tick failed:', error);
+    }
+    try {
+      await checkStatsReminders();
+    } catch (error) {
+      console.error('[Scheduler] checkStatsReminders tick failed:', error);
+    }
+  };
+
   // Run immediately on startup
-  void checkEndedMatches();
+  void runTick();
 
   // Then run every 1 minute (60000ms)
   const intervalId = setInterval(() => {
-    void checkEndedMatches();
+    void runTick();
   }, 60000);
 
   return intervalId;
