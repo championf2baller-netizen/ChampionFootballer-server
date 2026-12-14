@@ -9,6 +9,7 @@ import { xpPointsTable } from './xpPointsTable';
 import sequelize from '../config/database';
 import { computeAchievementState, toAchievementMatchInput } from './achievementChecker';
 import { isGuestUserRecord } from './playerIdentity';
+import { notifyAchievementUnlocked, checkTierMilestone } from '../services/pushNotifications';
 
 // Helper: Get all stats for a user in a league
 const COMPLETED_MATCH_STATUSES = ['RESULT_PUBLISHED', 'RESULT_UPLOADED'];
@@ -435,6 +436,19 @@ export async function calculateAndAwardXPAchievements(userId: string, leagueId?:
   } else {
     console.log(`No XP achievement count changes for ${userId}`);
   }
+
+  // Push notifications: newly unlocked achievements, then XP tier check.
+  // Fire-and-forget so achievement sync never blocks on FCM.
+  void (async () => {
+    for (const row of deltas) {
+      if (row.delta <= 0) continue;
+      const definition = xpAchievements.find((a) => a.id === row.id)?.definition || row.id;
+      for (let count = row.before + 1; count <= row.after; count++) {
+        await notifyAchievementUnlocked(userId, row.id, definition, count);
+      }
+    }
+    await checkTierMilestone(userId);
+  })().catch((err) => console.error(`[Push] Achievement/tier notification failed for user ${userId}:`, err));
   console.log(
     `[XP Sync] user=${userId} playedMatches=${playedMatchIds.length} leagues=${leagueIds.length} durationMs=${Date.now() - startedAt}`
   );
@@ -457,6 +471,13 @@ export async function awardXPAchievement(userId: string, achievementId: string) 
   
   console.log(`💰 XP REWARD! User ${userId}: +${achievement.xp} XP for "${achievement.definition}"`);
   console.log(`   Total XP: ${oldXP} → ${user.xp} (+${achievement.xp})`);
+
+  // Push notifications: achievement unlock, then XP tier check (fire-and-forget).
+  const countAfter = (user.achievements || []).filter((id) => id === achievementId).length;
+  void (async () => {
+    await notifyAchievementUnlocked(userId, achievementId, achievement.definition, countAfter);
+    await checkTierMilestone(userId);
+  })().catch((err) => console.error(`[Push] Achievement/tier notification failed for user ${userId}:`, err));
 }
 
 // Global XP calculation for all users
