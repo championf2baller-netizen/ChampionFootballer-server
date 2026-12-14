@@ -175,15 +175,28 @@ router.post('/picture', required, upload.single('profilePicture'), async (ctx: C
   if (!user) ctx.throw(404, 'User not found');
   if (!ctx.file) ctx.throw(400, 'No file uploaded');
 
-  // Upload to Cloudinary and save URL (with fallback to base64 data URL)
+  // Upload to Cloudinary and save URL. There is deliberately no base64
+  // fallback: profilePicture is VARCHAR(255), so a data URL can never be
+  // saved — it only turned a clear upload error into a confusing 500.
   let imageUrl = '';
   try {
     imageUrl = await uploadToCloudinary(ctx.file.buffer, 'profile-pictures');
   } catch (cErr) {
-    console.warn('Cloudinary upload fallback to base64 data URL for profile picture:', cErr);
-    const mime = ctx.file.mimetype || 'image/png';
-    const b64 = ctx.file.buffer.toString('base64');
-    imageUrl = `data:${mime};base64,${b64}`;
+    console.error('Cloudinary profile picture upload failed:', cErr);
+    ctx.status = 502;
+    ctx.body = {
+      success: false,
+      message: 'Image upload failed on the server. Please try again.',
+    };
+    return;
+  }
+  if (!imageUrl) {
+    ctx.status = 502;
+    ctx.body = {
+      success: false,
+      message: 'Image upload failed on the server. Please try again.',
+    };
+    return;
   }
 
   user.profilePicture = imageUrl;
