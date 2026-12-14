@@ -320,11 +320,33 @@ app.use(async (ctx, next) => {
     ctx.set('Vary', 'Origin');
     ctx.set('Access-Control-Allow-Credentials', 'true');
 
-    const uploadErr = error as { code?: string; name?: string; message?: string };
+    const uploadErr = error as { code?: string; name?: string; message?: string; statusCode?: number };
     if (uploadErr?.code === 'LIMIT_FILE_SIZE') {
       ctx.response.status = 400;
       ctx.response.body = {
-        message: 'Unable to upload image. Please ensure the file size is under 5MB.',
+        success: false,
+        message: 'Image is too large. Please upload an image under 5MB.',
+      };
+      return;
+    }
+    if (uploadErr?.name === 'MulterError') {
+      ctx.response.status = 400;
+      ctx.response.body = {
+        success: false,
+        message: uploadErr.code === 'LIMIT_UNEXPECTED_FILE'
+          ? 'Unexpected file. Please upload a single image.'
+          : 'Upload failed. Please choose a valid image under 5MB and try again.',
+      };
+      return;
+    }
+    // ApiError (e.g. upload fileFilter rejecting non-images) carries its
+    // own statusCode + user-facing message — send both to the client
+    // instead of masking them as a generic 500.
+    if (typeof uploadErr?.statusCode === 'number' && uploadErr.message) {
+      ctx.response.status = uploadErr.statusCode;
+      ctx.response.body = {
+        success: false,
+        message: uploadErr.message,
       };
       return;
     }
