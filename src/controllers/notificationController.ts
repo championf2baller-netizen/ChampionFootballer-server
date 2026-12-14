@@ -2,6 +2,12 @@ import { Context } from 'koa';
 import { QueryTypes } from 'sequelize';
 import Notification from '../models/Notification';
 import User from '../models/User';
+import {
+  getPreferences,
+  updatePreferences,
+  registerDevice,
+  removeDevice,
+} from '../services/pushNotifications';
 
 const importWithFallback = async <T = any>(specifier: string): Promise<T> => {
   try {
@@ -267,4 +273,86 @@ export const handleSeasonAction = async (ctx: Context) => {
     console.error('Error handling season action:', error);
     ctx.throw(500, 'Failed to process season action');
   }
+};
+
+// ---------------------------------------------------------------------------
+// Push notifications: device registration + category preferences
+// ---------------------------------------------------------------------------
+
+const VALID_PLATFORMS = ['android', 'ios', 'web'];
+
+export const registerPushDevice = async (ctx: Context) => {
+  const userId = ctx.state.user?.userId;
+  if (!userId) {
+    ctx.throw(401, 'Not authenticated');
+    return;
+  }
+
+  const { token, platform } = (ctx.request.body || {}) as { token?: unknown; platform?: unknown };
+  if (typeof token !== 'string' || token.trim() === '') {
+    ctx.status = 400;
+    ctx.body = { success: false, message: 'A valid device token is required' };
+    return;
+  }
+  if (typeof platform !== 'string' || !VALID_PLATFORMS.includes(platform)) {
+    ctx.status = 400;
+    ctx.body = { success: false, message: "Platform must be 'android', 'ios' or 'web'" };
+    return;
+  }
+
+  await registerDevice(String(userId), token.trim(), platform);
+  ctx.body = { success: true };
+};
+
+export const removePushDevice = async (ctx: Context) => {
+  const userId = ctx.state.user?.userId;
+  if (!userId) {
+    ctx.throw(401, 'Not authenticated');
+    return;
+  }
+
+  const { token } = (ctx.request.body || {}) as { token?: unknown };
+  if (typeof token !== 'string' || token.trim() === '') {
+    ctx.status = 400;
+    ctx.body = { success: false, message: 'A valid device token is required' };
+    return;
+  }
+
+  await removeDevice(token.trim());
+  ctx.body = { success: true };
+};
+
+export const getNotificationPreferences = async (ctx: Context) => {
+  const userId = ctx.state.user?.userId;
+  if (!userId) {
+    ctx.throw(401, 'Not authenticated');
+    return;
+  }
+
+  const preferences = await getPreferences(String(userId));
+  ctx.body = { success: true, preferences };
+};
+
+export const updateNotificationPreferences = async (ctx: Context) => {
+  const userId = ctx.state.user?.userId;
+  if (!userId) {
+    ctx.throw(401, 'Not authenticated');
+    return;
+  }
+
+  const body = (ctx.request.body || {}) as Record<string, unknown>;
+  const partial: { matchReminders?: boolean; statsReminders?: boolean; achievements?: boolean } = {};
+  for (const key of ['matchReminders', 'statsReminders', 'achievements'] as const) {
+    if (key in body) {
+      if (typeof body[key] !== 'boolean') {
+        ctx.status = 400;
+        ctx.body = { success: false, message: `${key} must be true or false` };
+        return;
+      }
+      partial[key] = body[key] as boolean;
+    }
+  }
+
+  const preferences = await updatePreferences(String(userId), partial);
+  ctx.body = { success: true, preferences };
 };
