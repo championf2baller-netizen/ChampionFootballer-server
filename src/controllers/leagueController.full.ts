@@ -1231,10 +1231,38 @@ export const getTrophyRoom = async (ctx: Context) => {
         console.log(`🔍 [Trophy Room] Using active season ${currentSeasonName} with ${matchesToUse.length} matches`);
       }
 
+      // The date an award was actually achieved is the date the season was
+      // decided — the last completed match in this scope. Stored snapshot
+      // awardedAt values were stamped with the moment the snapshot was
+      // first written, which made every historical award show the same
+      // month (e.g. all awards showing "Nov 2026").
+      const seasonAwardDate = ((): string | null => {
+        let bestMs = -Infinity;
+        let bestIso: string | null = null;
+        (matchesToUse || []).forEach((m: any) => {
+          if (normalizeStatus(m?.status) !== 'RESULT_PUBLISHED') return;
+          const raw = m?.date;
+          if (!raw) return;
+          const ms = new Date(raw).getTime();
+          if (Number.isFinite(ms) && ms > bestMs) {
+            bestMs = ms;
+            bestIso = new Date(ms).toISOString();
+          }
+        });
+        return bestIso;
+      })();
+
       if (hasValidSnapshot(currentSeasonRow, league.members || [])) {
         console.log(`🏆 [Trophy Room] Using cached snapshot for season: ${currentSeasonName}`);
         const snapshot = parseSnapshot(currentSeasonRow.trophyAwardSnapshot);
+        let snapshotNeedsDateRepair = false;
         Object.entries(snapshot).forEach(([title, entry]) => {
+          const correctedAwardedAt = entry.winnerId
+            ? (seasonAwardDate || entry.awardedAt)
+            : entry.awardedAt;
+          if (entry.winnerId && seasonAwardDate && entry.awardedAt !== seasonAwardDate) {
+            snapshotNeedsDateRepair = true;
+          }
           trophyWinners.push({
             title,
             winnerId: entry.winnerId,
@@ -1243,10 +1271,25 @@ export const getTrophyRoom = async (ctx: Context) => {
             leagueName: league.name,
             seasonId: currentSeasonId || undefined,
             seasonName: currentSeasonName || undefined,
-            awardedAt: entry.awardedAt,
+            awardedAt: correctedAwardedAt,
             updatedAt: entry.updatedAt,
           });
         });
+        // Heal stored snapshot dates that were stamped at first-write time
+        // instead of the date the award was achieved.
+        if (snapshotNeedsDateRepair && currentSeasonRow?.id) {
+          const repaired: TrophySnapshot = {};
+          Object.entries(snapshot).forEach(([title, entry]) => {
+            repaired[title] = {
+              ...entry,
+              awardedAt: entry.winnerId ? (seasonAwardDate || entry.awardedAt) : entry.awardedAt,
+            };
+          });
+          seasonSnapshotUpdates.push({
+            seasonId: String(currentSeasonRow.id),
+            snapshot: repaired,
+          });
+        }
         return;
       }
 
@@ -1446,11 +1489,12 @@ export const getTrophyRoom = async (ctx: Context) => {
         const winnerChanged = (hasValidWinner ? winnerId : null) !== prevWinnerId;
 
         const awardedAt = hasValidWinner
-          ? (hasTrophySnapshotColumn
-            ? (winnerChanged
-              ? nowIso
-              : (toIsoString(prev?.awardedAt) || toIsoString(prev?.updatedAt) || nowIso))
-            : null)
+          ? (seasonAwardDate
+            || (hasTrophySnapshotColumn
+              ? (winnerChanged
+                ? nowIso
+                : (toIsoString(prev?.awardedAt) || toIsoString(prev?.updatedAt) || nowIso))
+              : null))
           : null;
         const updatedAt = hasTrophySnapshotColumn
           ? (winnerChanged ? nowIso : (toIsoString(prev?.updatedAt) || null))
