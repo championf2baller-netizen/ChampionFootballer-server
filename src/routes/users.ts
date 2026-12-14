@@ -8,6 +8,7 @@ import { Op } from 'sequelize';
 import Match from '../models/Match';
 import Vote from '../models/Vote';
 import { calculateAndAwardXPAchievements } from '../utils/xpAchievementsEngine';
+import { checkTierMilestone } from '../services/pushNotifications';
 import { computeAchievementState, toAchievementMatchInput } from '../utils/achievementChecker';
 import { invalidateCache as invalidateMemoryCache } from '../middleware/memoryCache';
 const { User, League } = models
@@ -500,6 +501,11 @@ router.post('/me/achievements/award', required, async (ctx) => {
       const { recalcUserTotalXP } = await importWithFallback('../utils/xpRecalc.js');
       await recalcUserTotalXP(userId);
     } catch {}
+
+    // Push: XP tier milestone check after the XP recalculation (fire-and-forget).
+    void checkTierMilestone(userId).catch((err) =>
+      console.error('[Push] Tier milestone check failed after achievements award:', err)
+    );
     const UserModel = (models as any).User;
     const user = await UserModel.findByPk(userId, { attributes: ['id', 'xp', 'achievements'] });
     if (!user) {
