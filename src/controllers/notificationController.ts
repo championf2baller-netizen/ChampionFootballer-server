@@ -279,7 +279,7 @@ export const handleSeasonAction = async (ctx: Context) => {
 // Push notifications: device registration + category preferences
 // ---------------------------------------------------------------------------
 
-const VALID_PLATFORMS = ['android', 'ios', 'web'];
+const VALID_PLATFORMS = ['android', 'ios']; // push is mobile-app only
 
 export const registerPushDevice = async (ctx: Context) => {
   const userId = ctx.state.user?.userId;
@@ -296,7 +296,7 @@ export const registerPushDevice = async (ctx: Context) => {
   }
   if (typeof platform !== 'string' || !VALID_PLATFORMS.includes(platform)) {
     ctx.status = 400;
-    ctx.body = { success: false, message: "Platform must be 'android', 'ios' or 'web'" };
+    ctx.body = { success: false, message: "Platform must be 'android' or 'ios'" };
     return;
   }
 
