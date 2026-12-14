@@ -1336,7 +1336,7 @@ export const getCareerDashboard = async (ctx: Context) => {
     let leagueAvgDefensiveImpactVotes = 0.3;
     let leagueAvgImpact = 55.0;
     let leagueAvgWinRate = 50.0;
-    let leagueAvgWins = 2.5;
+    let leagueAvgWins = 0.5; // wins per player per match
     let leagueAvgExpectedGoals = 0.5;
     let leagueAvgExpectedAssists = 0.4;
     let leagueAvgExpectedCleanSheets = 0.1;
@@ -1531,22 +1531,22 @@ export const getCareerDashboard = async (ctx: Context) => {
           SUM(alp.goals) AS sum_goals,
           SUM(alp.assists) AS sum_assists,
           SUM(alp.clean_sheets) AS sum_clean_sheets,
-          AVG(alp.goals) AS avg_goals,
-          AVG(alp.assists) AS avg_assists,
-          AVG(alp.clean_sheets) AS avg_clean_sheets,
-          AVG(alp.defence) AS avg_defence,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.goals)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_goals,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.assists)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_assists,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.clean_sheets)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_clean_sheets,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.defence)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_defence,
           CASE
             WHEN SUM(alp.matches_count) > 0
             THEN LEAST(100.0, GREATEST(0.0, SUM(alp.impact_sum)::float / SUM(alp.matches_count)::float))
             ELSE 0.0
           END AS avg_impact,
-          AVG(COALESCE(pm.motm_votes, 0)) AS avg_motm_votes,
-          AVG(COALESCE(ptw.wins, 0)) AS avg_wins,
-          AVG(CASE WHEN alp.matches_count > 0 THEN (COALESCE(ptw.wins, 0)::float / alp.matches_count::float) * 100 ELSE 0 END) AS avg_win_rate,
-          AVG(CASE WHEN alp.matches_count > 0 THEN (alp.goals::float / alp.matches_count::float) ELSE 0 END) AS avg_expected_goals,
-          AVG(CASE WHEN alp.matches_count > 0 THEN (alp.assists::float / alp.matches_count::float) ELSE 0 END) AS avg_expected_assists,
-          AVG(CASE WHEN alp.matches_count > 0 THEN (alp.clean_sheets::float / alp.matches_count::float) ELSE 0 END) AS avg_expected_clean_sheets,
-          AVG(COALESCE(ptdi.def_votes, 0)) AS avg_def_votes
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(COALESCE(pm.motm_votes, 0))::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_motm_votes,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(COALESCE(ptw.wins, 0))::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_wins,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(COALESCE(ptw.wins, 0))::float / SUM(alp.matches_count)::float * 100 ELSE 0.0 END AS avg_win_rate,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.goals)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_expected_goals,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.assists)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_expected_assists,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(alp.clean_sheets)::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_expected_clean_sheets,
+          CASE WHEN SUM(alp.matches_count) > 0 THEN SUM(COALESCE(ptdi.def_votes, 0))::float / SUM(alp.matches_count)::float ELSE 0.0 END AS avg_def_votes
         FROM ActiveLeaguePlayers alp
         LEFT JOIN PlayerTotalWins ptw ON alp.user_id = ptw.user_id
         LEFT JOIN PlayerMotm pm ON alp.user_id = pm.user_id
@@ -1563,7 +1563,7 @@ export const getCareerDashboard = async (ctx: Context) => {
       });
 
       const avgRow = avgResults && avgResults[0];
-      if (avgRow) {
+      if (avgRow && Number(avgRow.total_players) > 0) {
         if (avgRow.avg_expected_goals != null) leagueAvgExpectedGoals = Number(avgRow.avg_expected_goals);
         if (avgRow.avg_expected_assists != null) leagueAvgExpectedAssists = Number(avgRow.avg_expected_assists);
         if (avgRow.avg_expected_clean_sheets != null) leagueAvgExpectedCleanSheets = Number(avgRow.avg_expected_clean_sheets);
@@ -1689,36 +1689,36 @@ export const getCareerDashboard = async (ctx: Context) => {
     const leagueComparisonRows = [
       {
         metric: 'Goals',
-        yourTotal: goals,
-        yourDisplay: String(goals),
+        yourTotal: played > 0 ? goals / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? goals / played : 0),
         leagueAverage: leagueAverage.goals,
         leagueDisplay: formatStatDecimal(leagueAverage.goals),
       },
       {
         metric: 'Assists',
-        yourTotal: assists,
-        yourDisplay: String(assists),
+        yourTotal: played > 0 ? assists / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? assists / played : 0),
         leagueAverage: leagueAverage.assists,
         leagueDisplay: formatStatDecimal(leagueAverage.assists),
       },
       {
         metric: 'Clean Sheets',
-        yourTotal: cleanSheets,
-        yourDisplay: String(cleanSheets),
+        yourTotal: played > 0 ? cleanSheets / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? cleanSheets / played : 0),
         leagueAverage: leagueAverage.cleanSheets,
         leagueDisplay: formatStatDecimal(leagueAverage.cleanSheets),
       },
       {
         metric: 'MOTM Votes',
-        yourTotal: motmVotes,
-        yourDisplay: String(motmVotes),
+        yourTotal: played > 0 ? motmVotes / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? motmVotes / played : 0),
         leagueAverage: leagueAverage.motmVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.motmVotes),
       },
       {
         metric: 'Defensive Impact Votes',
-        yourTotal: defensiveImpactVotes,
-        yourDisplay: String(defensiveImpactVotes),
+        yourTotal: played > 0 ? defensiveImpactVotes / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? defensiveImpactVotes / played : 0),
         leagueAverage: leagueAverage.defensiveImpactVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.defensiveImpactVotes),
       },
@@ -1760,11 +1760,11 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Wins',
         rank: 2,
-        yourTotal: wins,
-        yourDisplay: String(wins),
+        yourTotal: played > 0 ? wins / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? wins / played : 0),
         leagueAverage: leagueAverage.wins,
         leagueDisplay: formatStatDecimal(leagueAverage.wins),
-        qualified: leagueAverage.wins > 0 && wins >= 1.25 * leagueAverage.wins,
+        qualified: leagueAverage.wins > 0 && (played > 0 ? wins / played : 0) >= 1.25 * leagueAverage.wins,
       },
       {
         metric: 'Captains Performance',
@@ -1778,47 +1778,47 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Frequent Top Performer',
         rank: 4,
-        yourTotal: motmVotes,
-        yourDisplay: String(motmVotes),
+        yourTotal: played > 0 ? motmVotes / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? motmVotes / played : 0),
         leagueAverage: leagueAverage.motmVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.motmVotes),
-        qualified: leagueAverage.motmVotes > 0 && motmVotes >= 1.25 * leagueAverage.motmVotes,
+        qualified: leagueAverage.motmVotes > 0 && (played > 0 ? motmVotes / played : 0) >= 1.25 * leagueAverage.motmVotes,
       },
       {
         metric: 'Individual Brilliances',
         rank: 5,
-        yourTotal: defensiveImpactVotes,
-        yourDisplay: String(defensiveImpactVotes),
+        yourTotal: played > 0 ? defensiveImpactVotes / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? defensiveImpactVotes / played : 0),
         leagueAverage: leagueAverage.defensiveImpactVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.defensiveImpactVotes),
-        qualified: defensiveImpactVotes > 3 || (leagueAverage.defensiveImpactVotes > 0 && defensiveImpactVotes >= 1.25 * leagueAverage.defensiveImpactVotes),
+        qualified: defensiveImpactVotes > 3 || (leagueAverage.defensiveImpactVotes > 0 && (played > 0 ? defensiveImpactVotes / played : 0) >= 1.25 * leagueAverage.defensiveImpactVotes),
       },
       {
         metric: 'Clean Sheet',
         rank: 6,
-        yourTotal: cleanSheets,
-        yourDisplay: String(cleanSheets),
+        yourTotal: played > 0 ? cleanSheets / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? cleanSheets / played : 0),
         leagueAverage: leagueAverage.cleanSheets,
         leagueDisplay: formatStatDecimal(leagueAverage.cleanSheets),
-        qualified: cleanSheets > 0 && (leagueAverage.cleanSheets > 0 ? cleanSheets >= 1.25 * leagueAverage.cleanSheets : true),
+        qualified: cleanSheets > 0 && (leagueAverage.cleanSheets > 0 ? (played > 0 ? cleanSheets / played : 0) >= 1.25 * leagueAverage.cleanSheets : true),
       },
       {
         metric: 'Goals',
         rank: 7,
-        yourTotal: goals,
-        yourDisplay: String(goals),
+        yourTotal: played > 0 ? goals / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? goals / played : 0),
         leagueAverage: leagueAverage.goals,
         leagueDisplay: formatStatDecimal(leagueAverage.goals),
-        qualified: goals > 0 && (leagueAverage.goals > 0 ? goals >= 1.25 * leagueAverage.goals : true),
+        qualified: goals > 0 && (leagueAverage.goals > 0 ? (played > 0 ? goals / played : 0) >= 1.25 * leagueAverage.goals : true),
       },
       {
         metric: 'Assist',
         rank: 7,
-        yourTotal: assists,
-        yourDisplay: String(assists),
+        yourTotal: played > 0 ? assists / played : 0,
+        yourDisplay: formatStatDecimal(played > 0 ? assists / played : 0),
         leagueAverage: leagueAverage.assists,
         leagueDisplay: formatStatDecimal(leagueAverage.assists),
-        qualified: assists > 0 && (leagueAverage.assists > 0 ? assists >= 1.25 * leagueAverage.assists : true),
+        qualified: assists > 0 && (leagueAverage.assists > 0 ? (played > 0 ? assists / played : 0) >= 1.25 * leagueAverage.assists : true),
       },
     ].map((s) => ({
       ...s,
