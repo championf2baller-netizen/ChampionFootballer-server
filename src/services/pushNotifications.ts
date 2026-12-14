@@ -1,17 +1,24 @@
 /**
- * Firebase Cloud Messaging push notifications.
+ * Firebase Cloud Messaging push notifications (mobile app only).
  *
- * Categories (see CONTRACT.md):
+ * Automated categories (see CONTRACT.md), each gated by a user toggle:
  *  - match_reminders: 24h + 1h before kickoff
  *  - stats_reminders: score uploaded + 24h after match end
  *  - achievements:    achievement unlocks + XP tier milestones
+ *
+ * Plus category 'general': every other in-app (Alerts) notification
+ * also sends a push, via initInAppNotificationPushHook(). General
+ * pushes always send — the three toggles only gate the automated
+ * categories above.
  *
  * Behaviour guarantees:
  *  - Preferences are checked at send time, so toggles apply immediately.
  *  - Dedupe via push_notification_log unique (user_id, dedupe_key):
  *    the log row is inserted before sending, so a reminder can never
  *    be sent twice to the same user, even across restarts.
- *  - Every push also creates an in-app Notification row for the Alerts list.
+ *  - Every automated push also creates an in-app Notification row for
+ *    the Alerts list, marked meta.pushSent so the hook does not
+ *    double-push it.
  *  - Degrades gracefully when Firebase env vars are not set yet:
  *    FCM sends become no-ops (one warning logged), in-app rows,
  *    preferences and device registration all keep working.
@@ -29,7 +36,7 @@ import models from '../models';
 
 const { User, Notification, DeviceToken, NotificationPreference, PushNotificationLog, MatchAvailability } = models;
 
-export type PushCategory = 'match_reminders' | 'stats_reminders' | 'achievements';
+export type PushCategory = 'match_reminders' | 'stats_reminders' | 'achievements' | 'general';
 
 export interface NotificationPreferences {
   matchReminders: boolean;
@@ -169,6 +176,9 @@ export function tierDedupeKey(tierName: string): string {
 }
 
 export function preferenceAllows(prefs: NotificationPreferences, category: PushCategory): boolean {
+  // 'general' (mirrored Alerts notifications) always pushes; the three
+  // toggles only gate the automated categories.
+  if (category === 'general') return true;
   if (category === 'match_reminders') return prefs.matchReminders;
   if (category === 'stats_reminders') return prefs.statsReminders;
   return prefs.achievements;
@@ -302,7 +312,13 @@ export async function removeDevice(token: string): Promise<void> {
 
 export interface PushPayload {
   category: PushCategory;
-  type: 'match_reminder_24h' | 'match_reminder_1h' | 'stats_reminder' | 'achievement_unlocked' | 'tier_up';
+  /**
+   * Automated types: 'match_reminder_24h' | 'match_reminder_1h' |
+   * 'stats_reminder' | 'achievement_unlocked' | 'tier_up'. For
+   * 'general' pushes this is the in-app notification's own type
+   * (MATCH_CREATED, MATCH_ENDED, ...).
+   */
+  type: string;
   title: string;
   body: string;
   dedupeKey: string;
@@ -316,7 +332,7 @@ export interface PushPayload {
   };
 }
 
-const IN_APP_TYPE: Record<PushPayload['type'], string> = {
+const IN_APP_TYPE: Record<string, string> = {
   match_reminder_24h: 'MATCH_REMINDER',
   match_reminder_1h: 'MATCH_REMINDER',
   stats_reminder: 'STATS_REMINDER',
@@ -331,15 +347,16 @@ const isUniqueViolation = (err: any): boolean =>
   err?.parent?.code === '23505';
 
 /**
- * Send one push to one user. Returns true when the notification was
- * issued (log + in-app rows created; FCM delivery is best-effort),
- * false when skipped (preference off or already sent). Never throws.
+ * Shared delivery path: dedupe log, optional in-app Alerts row, FCM
+ * multicast to the user's app devices, dead-token pruning.
+ * Returns true when issued, false when already sent. Never throws.
  */
-export async function sendPushToUser(userId: string, payload: PushPayload): Promise<boolean> {
+async function deliverPush(
+  userId: string,
+  payload: PushPayload,
+  options: { createInAppRow: boolean }
+): Promise<boolean> {
   try {
-    const prefs = await getPreferences(userId);
-    if (!preferenceAllows(prefs, payload.category)) return false;
-
     // Dedupe first: if this row already exists, we have sent before.
     try {
       await PushNotificationLog.create({
@@ -369,26 +386,30 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
       if (typeof value === 'string' && !(key in data)) data[key] = value;
     });
 
-    // In-app Alerts row (always, even without devices/Firebase).
-    try {
-      await Notification.create({
-        user_id: userId,
-        type: IN_APP_TYPE[payload.type],
-        title: payload.title,
-        body: payload.body,
-        meta: {
-          matchId: data.matchId || null,
-          leagueId: data.leagueId || null,
-          category: payload.category,
-          type: payload.type,
-          screen: data.screen,
-          url: data.url,
-        },
-        read: false,
-        created_at: new Date(),
-      } as any);
-    } catch (err) {
-      console.error(`[Push] Failed to create in-app notification for user ${userId}:`, err);
+    if (options.createInAppRow) {
+      // In-app Alerts row (always, even without devices/Firebase).
+      // meta.pushSent tells the in-app hook this row already pushed.
+      try {
+        await Notification.create({
+          user_id: userId,
+          type: IN_APP_TYPE[payload.type] || payload.type,
+          title: payload.title,
+          body: payload.body,
+          meta: {
+            matchId: data.matchId || null,
+            leagueId: data.leagueId || null,
+            category: payload.category,
+            type: payload.type,
+            screen: data.screen,
+            url: data.url,
+            pushSent: true,
+          },
+          read: false,
+          created_at: new Date(),
+        } as any);
+      } catch (err) {
+        console.error(`[Push] Failed to create in-app notification for user ${userId}:`, err);
+      }
     }
 
     const devices = await DeviceToken.findAll({
@@ -401,8 +422,6 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
     if (!messaging) return true;
 
     const tokens = devices.map((d: any) => d.token);
-    const clientUrl = (process.env.CLIENT_URL || '').replace(/\/+$/, '');
-    const webLink = clientUrl.startsWith('https://') && data.url ? `${clientUrl}${data.url}` : undefined;
 
     const response = await messaging.sendEachForMulticast({
       tokens,
@@ -414,10 +433,6 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
       },
       apns: {
         payload: { aps: { sound: 'default' } },
-      },
-      webpush: {
-        ...(webLink ? { fcmOptions: { link: webLink } } : {}),
-        notification: { icon: '/favicon.ico' },
       },
     });
 
@@ -440,9 +455,122 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
 
     return true;
   } catch (err) {
-    console.error(`[Push] sendPushToUser failed for user ${userId} (${payload.type}):`, err);
+    console.error(`[Push] deliverPush failed for user ${userId} (${payload.type}):`, err);
     return false;
   }
+}
+
+/**
+ * Send one automated-category push to one user, gated by their
+ * preference toggle, and mirror it into the Alerts list.
+ * Returns true when issued, false when skipped (preference off or
+ * already sent). Never throws.
+ */
+export async function sendPushToUser(userId: string, payload: PushPayload): Promise<boolean> {
+  try {
+    const prefs = await getPreferences(userId);
+    if (!preferenceAllows(prefs, payload.category)) return false;
+  } catch (err) {
+    console.error(`[Push] sendPushToUser preference check failed for user ${userId}:`, err);
+    return false;
+  }
+  return deliverPush(userId, payload, { createInAppRow: true });
+}
+
+// ---------------------------------------------------------------------------
+// Mirror every in-app (Alerts) notification to push (category 'general')
+// ---------------------------------------------------------------------------
+
+/** Minimal shape of a Notification row the hook needs. */
+export interface InAppNotificationLike {
+  id?: string | null;
+  user_id?: string | null;
+  type?: string | null;
+  title?: string | null;
+  body?: string | null;
+  meta?: any;
+}
+
+/**
+ * Derive the push data payload for a mirrored Alerts notification:
+ * match context wins, then league, else home.
+ */
+export function inAppPushData(notification: InAppNotificationLike): {
+  screen: string;
+  matchId: string;
+  leagueId: string;
+  url: string;
+} {
+  const meta = (notification?.meta && typeof notification.meta === 'object' ? notification.meta : {}) as any;
+  const matchId = meta.matchId ? String(meta.matchId) : '';
+  const leagueId = meta.leagueId ? String(meta.leagueId) : '';
+  if (matchId) {
+    return { screen: 'match', matchId, leagueId, url: `/match/${matchId}` };
+  }
+  if (leagueId) {
+    return { screen: 'league', matchId: '', leagueId, url: `/league/${leagueId}` };
+  }
+  return { screen: 'home', matchId: '', leagueId: '', url: '/home' };
+}
+
+/** True when this Alerts row should also go out as a push. */
+export function shouldMirrorInAppNotification(notification: InAppNotificationLike): boolean {
+  if (!notification?.id || !notification?.user_id) return false;
+  // Rows created by sendPushToUser already pushed; don't double-send.
+  if (notification.meta && typeof notification.meta === 'object' && notification.meta.pushSent === true) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Push mirror for one Alerts notification. Always sends (no toggle
+ * gates 'general'), deduped by notification id. Fire-and-forget:
+ * never throws into the request that created the notification.
+ */
+export function pushForInAppNotification(notification: InAppNotificationLike): void {
+  try {
+    if (!shouldMirrorInAppNotification(notification)) return;
+    const data = inAppPushData(notification);
+    void deliverPush(
+      String(notification.user_id),
+      {
+        category: 'general',
+        type: String(notification.type || 'GENERAL'),
+        title: String(notification.title || 'Champion Footballer'),
+        body: String(notification.body || ''),
+        dedupeKey: `inapp:${notification.id}`,
+        matchId: data.matchId || null,
+        data,
+      },
+      { createInAppRow: false }
+    ).catch((err) => {
+      console.error(`[Push] Failed to mirror in-app notification ${notification.id}:`, err);
+    });
+  } catch (err) {
+    console.error('[Push] pushForInAppNotification failed:', err);
+  }
+}
+
+let inAppHookRegistered = false;
+
+/**
+ * Register Sequelize hooks so EVERY Notification row creation (single
+ * or bulk, anywhere in the codebase) also sends a push to that user.
+ * Call once at startup; safe to call again (no double registration).
+ */
+export function initInAppNotificationPushHook(): void {
+  if (inAppHookRegistered) return;
+  inAppHookRegistered = true;
+
+  Notification.afterCreate((instance: any) => {
+    pushForInAppNotification(instance);
+  });
+  Notification.afterBulkCreate((instances: readonly any[]) => {
+    (instances || []).forEach((instance) => pushForInAppNotification(instance));
+  });
+
+  console.log('[Push] In-app notification push mirror hook registered');
 }
 
 // ---------------------------------------------------------------------------
