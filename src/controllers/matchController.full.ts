@@ -118,8 +118,7 @@ const getLeagueXPMap = async (
     match_count: number | string;
   }>(xpQuery, { bind: [leagueId], type: QueryTypes.SELECT });
 
-  let leagueTotalXP = 0;
-  let leagueTotalAppearances = 0;
+  const nonZeroAvgValues: number[] = [];
 
   xpRows.forEach((row) => {
     const uid = String(row.user_id);
@@ -127,14 +126,15 @@ const getLeagueXPMap = async (
     const matchCount = Number(row.match_count) || 0;
     const avgVal = matchCount > 0 ? Math.floor(((totalXP / matchCount) + 1e-9) * 100) / 100 : 0;
     avgMap[uid] = avgVal;
-    leagueTotalXP += totalXP;
-    leagueTotalAppearances += matchCount;
+    if (avgVal > 0) {
+      nonZeroAvgValues.push(avgVal);
+    }
   });
 
-  // League average XP = total XP / total player-match appearances
   let leagueAvgXPValue = 0;
-  if (leagueTotalAppearances > 0) {
-    leagueAvgXPValue = Math.floor(((leagueTotalXP / leagueTotalAppearances) + 1e-9) * 100) / 100;
+  if (nonZeroAvgValues.length > 0) {
+    const sum = nonZeroAvgValues.reduce((a, b) => a + b, 0);
+    leagueAvgXPValue = Math.floor(((sum / nonZeroAvgValues.length) + 1e-9) * 100) / 100;
   }
 
   return { avgMap, leagueAvgXPValue };
