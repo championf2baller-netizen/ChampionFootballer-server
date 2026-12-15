@@ -519,6 +519,15 @@ async function applyPerformanceIndexesIfEnabled() {
     `);
     await q('CREATE INDEX IF NOT EXISTS idx_votes_matchid ON "Votes"("matchId");');
     await q('CREATE INDEX IF NOT EXISTS idx_votes_votedfor_match ON "Votes"("votedForId", "matchId");');
+    await q('CREATE INDEX IF NOT EXISTS idx_votes_voter_match ON "Votes"("voterId", "matchId");');
+
+    // Notifications list (polled per user) + scheduler MATCH_ENDED check
+    await q('CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);');
+    await q(`CREATE INDEX IF NOT EXISTS idx_notifications_type_match ON notifications(type, (meta->>'matchId'));`);
+
+    // Scheduler scans: ended matches and upcoming kickoffs
+    await q('CREATE INDEX IF NOT EXISTS idx_matches_end_status ON "Matches"("end", status);');
+    await q('CREATE INDEX IF NOT EXISTS idx_matches_start_status ON "Matches"("start", status);');
 
     console.log('[DB] Performance indexes ensured.');
   } catch (e) {
