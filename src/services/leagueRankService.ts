@@ -287,8 +287,9 @@ export async function calculateAndSaveLeaguePlayerRanks(
     const lastMatch = matches.length > 0 ? matches[matches.length - 1] : null;
     const effectiveLastMatchId = triggerMatchId || lastMatch?.id || null;
 
-    // 6. Build rank updates and persist
-    const upsertPromises = members.map(async (m) => {
+    // 6. Build rank updates and persist in ONE bulk upsert
+    // (previously one INSERT per member).
+    const rankRows = members.map((m) => {
       const uid = String(m.id);
       const curr = currentRanksMap.get(uid) ?? members.length;
       let prev: number | null = null;
@@ -310,14 +311,27 @@ export async function calculateAndSaveLeaguePlayerRanks(
       rankChanges[uid] = change;
       currentRanks[uid] = curr;
       previousRanks[uid] = prev;
+      return { uid, curr, prev, change };
+    });
 
+    if (rankRows.length > 0) {
+      // Bind layout: $1 leagueId, $2 seasonId, then per-row
+      // (userId, currentRank, previousRank, rankChange) starting at $3,
+      // with lastMatchId appended last.
+      const bind: any[] = [leagueId, seasonId || null];
+      const rowsSql = rankRows
+        .map((r) => {
+          bind.push(r.uid, r.curr, r.prev, r.change);
+          const b = bind.length - 4;
+          return `(gen_random_uuid(), $1, $2, $${b + 1}::uuid, $${b + 2}::int, $${b + 3}::int, $${b + 4}::int, $${rankRows.length * 4 + 3}, NOW(), NOW())`;
+        })
+        .join(', ');
+      bind.push(effectiveLastMatchId);
       await sequelize.query(`
         INSERT INTO "LeaguePlayerRanks" (
           "id", "leagueId", "seasonId", "userId", "currentRank", "previousRank", "rankChange", "lastMatchId", "createdAt", "updatedAt"
         )
-        VALUES (
-          gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, NOW(), NOW()
-        )
+        VALUES ${rowsSql}
         ON CONFLICT ("leagueId", "userId", COALESCE("seasonId", '00000000-0000-0000-0000-000000000000'::uuid))
         DO UPDATE SET
           "previousRank" = EXCLUDED."previousRank",
@@ -325,21 +339,8 @@ export async function calculateAndSaveLeaguePlayerRanks(
           "rankChange" = EXCLUDED."rankChange",
           "lastMatchId" = EXCLUDED."lastMatchId",
           "updatedAt" = NOW()
-      `, {
-        bind: [
-          leagueId,
-          seasonId || null,
-          uid,
-          curr,
-          prev,
-          change,
-          effectiveLastMatchId
-        ],
-        type: QueryTypes.UPSERT
-      });
-    });
-
-    await Promise.all(upsertPromises);
+      `, { bind, type: QueryTypes.UPSERT });
+    }
 
     // Invalidate caches so callers get fresh data
     try {
