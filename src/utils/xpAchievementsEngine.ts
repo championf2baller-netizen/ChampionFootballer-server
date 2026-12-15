@@ -10,6 +10,7 @@ import sequelize from '../config/database';
 import { computeAchievementState, toAchievementMatchInput } from './achievementChecker';
 import { isGuestUserRecord } from './playerIdentity';
 import { notifyAchievementUnlocked, checkTierMilestone } from '../services/pushNotifications';
+import { debugLog } from './debugLog';
 
 // Helper: Get all stats for a user in a league
 const COMPLETED_MATCH_STATUSES = ['RESULT_PUBLISHED', 'RESULT_UPLOADED'];
@@ -173,12 +174,12 @@ async function getUserAllLeaguesStats(userId: string) {
 }
 
 export async function calculateAndAwardXPAchievements(userId: string, leagueId?: string) {
-  console.log(`Starting XP achievement sync for user ${userId}${leagueId ? ` in league ${leagueId}` : ''}`);
+  debugLog(`Starting XP achievement sync for user ${userId}${leagueId ? ` in league ${leagueId}` : ''}`);
 
   const user = await User.findByPk(userId);
 
   if (!user || isGuestUserRecord(user)) {
-    console.log(`User ${userId} not found or is guest player for achievement sync`);
+    debugLog(`User ${userId} not found or is guest player for achievement sync`);
     return;
   }
 
@@ -222,7 +223,7 @@ export async function calculateAndAwardXPAchievements(userId: string, leagueId?:
       user.achievements = nextAchievementIds;
       await user.save();
     }
-    console.log(`User ${userId} has no matches. XP achievements cleared.`);
+    debugLog(`User ${userId} has no matches. XP achievements cleared.`);
     return;
   }
 
@@ -258,7 +259,7 @@ export async function calculateAndAwardXPAchievements(userId: string, leagueId?:
       user.achievements = nextAchievementIds;
       await user.save();
     }
-    console.log(`User ${userId} has no matches for this scope. XP achievements cleared.`);
+    debugLog(`User ${userId} has no matches for this scope. XP achievements cleared.`);
     return;
   }
 
@@ -432,9 +433,9 @@ export async function calculateAndAwardXPAchievements(userId: string, leagueId?:
     .filter((row) => row.delta !== 0);
 
   if (deltas.length > 0) {
-    console.log(`Achievement sync changes for ${userId}:`, deltas);
+    debugLog(`Achievement sync changes for ${userId}:`, deltas);
   } else {
-    console.log(`No XP achievement count changes for ${userId}`);
+    debugLog(`No XP achievement count changes for ${userId}`);
   }
 
   // Push notifications: newly unlocked achievements, then XP tier check.
@@ -449,7 +450,7 @@ export async function calculateAndAwardXPAchievements(userId: string, leagueId?:
     }
     await checkTierMilestone(userId);
   })().catch((err) => console.error(`[Push] Achievement/tier notification failed for user ${userId}:`, err));
-  console.log(
+  debugLog(
     `[XP Sync] user=${userId} playedMatches=${playedMatchIds.length} leagues=${leagueIds.length} durationMs=${Date.now() - startedAt}`
   );
 }
