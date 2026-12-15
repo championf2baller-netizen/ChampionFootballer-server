@@ -47,18 +47,55 @@ Object.values(models).forEach((model: any) => {
 export default models;
 export { User, League, Match, Season, MatchGuest, MatchStatistics, Session, Vote, MatchAvailability, Notification, MatchPlayerLayout, StaticContent, DeviceToken, NotificationPreference, PushNotificationLog };
 
-// Helper to clear player-related caches
-const clearPlayerCaches = () => {
+// Helper to clear player-related caches, scoped to the affected users
+// and/or league when known (keys embed user/league ids). Previously every
+// write wiped these caches for ALL users, so the next 20 requests all
+// recomputed heavy profile/trophy data at once.
+const PLAYER_CACHE_PREFIXES = [
+  'player_profile_',
+  'player_trophies_',
+  'achievements:',
+  'user_achievements_',
+  'user_global_stats_',
+  'trophy_room_v2_',
+  'career_dashboard_',
+];
+const clearPlayerCaches = (scope?: { userIds?: Array<string | null | undefined>; leagueId?: string | null }) => {
   try {
-    cache.clearPattern('player_profile_');
-    cache.clearPattern('player_trophies_');
-    cache.clearPattern('achievements:');
-    cache.clearPattern('user_achievements_');
-    cache.clearPattern('user_global_stats_');
-    cache.clearPattern('trophy_room_v2_');
+    const userIds = (scope?.userIds || []).map((id) => String(id || '')).filter(Boolean);
+    const leagueId = scope?.leagueId ? String(scope.leagueId) : '';
+    if (userIds.length === 0 && !leagueId) {
+      PLAYER_CACHE_PREFIXES.forEach((prefix) => cache.clearPattern(prefix));
+      return;
+    }
+    cache.clearWhere((key) => {
+      if (!PLAYER_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix))) return false;
+      if (leagueId && key.includes(leagueId)) return true;
+      return userIds.some((uid) => key.includes(uid));
+    });
+    userIds.forEach((uid) => {
+      cache.del(`user_achievements_${uid}`);
+      cache.del(`user_global_stats_${uid}`);
+    });
   } catch (err) {
     console.error('Failed to clear player caches:', err);
   }
+};
+
+// matchId -> leagueId lookup cache for stats hooks (avoids a DB query
+// on every stats write).
+const matchLeagueCache = new Map<string, string>();
+const leagueIdForMatch = async (matchId: string): Promise<string | null> => {
+  if (!matchId) return null;
+  const cached = matchLeagueCache.get(matchId);
+  if (cached) return cached;
+  const match = await Match.findByPk(matchId, { attributes: ['leagueId'] });
+  const leagueId = match?.leagueId ? String(match.leagueId) : null;
+  if (leagueId) {
+    if (matchLeagueCache.size >= 500) matchLeagueCache.clear();
+    matchLeagueCache.set(matchId, leagueId);
+  }
+  return leagueId;
 };
 
 // Helper to clear league completion cache safely without static circular dependencies
@@ -75,12 +112,8 @@ const clearLeagueCompletionCache = (leagueId?: string) => {
 try {
   Match.addHook('afterCreate', (instance: any) => {
     try { invalidateServerCache('/matches'); invalidateServerCache('/leagues'); } catch { }
-    try { clearPlayerCaches(); } catch { }
+    try { clearPlayerCaches({ leagueId: instance.leagueId }); } catch { }
     try { clearLeagueCompletionCache(instance.leagueId); } catch { }
-    try {
-      const payload = JSON.stringify({ id: instance.id, leagueId: instance.leagueId, status: instance.status });
-      sequelize.query("NOTIFY match_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
     realtime.broadcast('match-created', {
       id: instance.id,
       leagueId: instance.leagueId,
@@ -90,12 +123,8 @@ try {
   });
   Match.addHook('afterUpdate', (instance: any) => {
     try { invalidateServerCache('/matches'); invalidateServerCache('/leagues'); } catch { }
-    try { clearPlayerCaches(); } catch { }
+    try { clearPlayerCaches({ leagueId: instance.leagueId }); } catch { }
     try { clearLeagueCompletionCache(instance.leagueId); } catch { }
-    try {
-      const payload = JSON.stringify({ id: instance.id, leagueId: instance.leagueId, status: instance.status });
-      sequelize.query("NOTIFY match_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
     realtime.broadcast('match-updated', {
       id: instance.id,
       leagueId: instance.leagueId,
@@ -107,40 +136,24 @@ try {
   });
   Match.addHook('afterDestroy', (instance: any) => {
     try { invalidateServerCache('/matches'); invalidateServerCache('/leagues'); } catch { }
-    try { clearPlayerCaches(); } catch { }
+    try { clearPlayerCaches({ leagueId: instance.leagueId }); } catch { }
     try { clearLeagueCompletionCache(instance.leagueId); } catch { }
-    try {
-      const payload = JSON.stringify({ id: instance.id, leagueId: instance.leagueId, deleted: true });
-      sequelize.query("NOTIFY match_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
     realtime.broadcast('match-deleted', { id: instance.id, leagueId: instance.leagueId });
   });
 
   League.addHook('afterCreate', (l: any) => {
     try { invalidateServerCache('/leagues'); } catch { }
-    try { clearPlayerCaches(); } catch { }
-    try {
-      const payload = JSON.stringify({ id: l.id, name: l.name });
-      sequelize.query("NOTIFY league_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
+    try { clearPlayerCaches({ leagueId: l.id }); } catch { }
     realtime.broadcast('league-created', { id: l.id, name: l.name });
   });
   League.addHook('afterUpdate', (l: any) => {
     try { invalidateServerCache('/leagues'); } catch { }
-    try { clearPlayerCaches(); } catch { }
-    try {
-      const payload = JSON.stringify({ id: l.id, name: l.name });
-      sequelize.query("NOTIFY league_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
+    try { clearPlayerCaches({ leagueId: l.id }); } catch { }
     realtime.broadcast('league-updated', { id: l.id, name: l.name });
   });
   League.addHook('afterDestroy', (l: any) => {
     try { invalidateServerCache('/leagues'); invalidateServerCache('/matches'); } catch { }
-    try { clearPlayerCaches(); } catch { }
-    try {
-      const payload = JSON.stringify({ id: l.id, deleted: true });
-      sequelize.query("NOTIFY league_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
+    try { clearPlayerCaches({ leagueId: l.id }); } catch { }
     realtime.broadcast('league-deleted', { id: l.id });
   });
 
@@ -151,11 +164,7 @@ try {
   // Votes affect leaderboard and match vote tallies
   Vote.addHook('afterCreate', (v: any) => {
     try { invalidateServerCache('/leaderboard'); invalidateServerCache('/matches'); } catch { }
-    try { clearPlayerCaches(); } catch { }
-    try {
-      const payload = JSON.stringify({ matchId: v.matchId || v.match_id, voterId: v.voterId || v.voter_id, votedForId: v.votedForId || v.voted_for_id });
-      sequelize.query("NOTIFY vote_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
+    try { clearPlayerCaches({ userIds: [v.votedForId || v.voted_for_id, v.voterId || v.voter_id] }); } catch { }
     realtime.broadcast('vote-updated', {
       matchId: v.matchId || v.match_id,
       voterId: v.voterId || v.voter_id,
@@ -165,11 +174,7 @@ try {
   });
   Vote.addHook('afterDestroy', (v: any) => {
     try { invalidateServerCache('/leaderboard'); invalidateServerCache('/matches'); } catch { }
-    try { clearPlayerCaches(); } catch { }
-    try {
-      const payload = JSON.stringify({ matchId: v.matchId || v.match_id, voterId: v.voterId || v.voter_id, votedForId: v.votedForId || v.voted_for_id, deleted: true });
-      sequelize.query("NOTIFY vote_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
+    try { clearPlayerCaches({ userIds: [v.votedForId || v.voted_for_id, v.voterId || v.voter_id] }); } catch { }
     realtime.broadcast('vote-updated', {
       matchId: v.matchId || v.match_id,
       voterId: v.voterId || v.voter_id,
@@ -181,19 +186,15 @@ try {
   // Match statistics updates impact player stats, rankings, and match views
   MatchStatistics.addHook('afterCreate', async (s: any) => {
     try { invalidateServerCache('/players'); invalidateServerCache('/world-ranking'); invalidateServerCache('/matches'); } catch { }
-    try { clearPlayerCaches(); } catch { }
+    try { clearPlayerCaches({ userIds: [s.userId || s.user_id] }); } catch { }
     try {
-      const match = await Match.findByPk(s.match_id || s.matchId, { attributes: ['leagueId'] });
-      if (match && match.leagueId) {
-        clearLeagueCompletionCache(match.leagueId);
+      const leagueId = await leagueIdForMatch(String(s.match_id || s.matchId || ''));
+      if (leagueId) {
+        clearLeagueCompletionCache(leagueId);
       }
     } catch (err) {
       console.error('Failed to invalidate league completion cache on match statistics create:', err);
     }
-    try {
-      const payload = JSON.stringify({ matchId: s.matchId || s.match_id, playerId: s.userId || s.user_id, action: 'created' });
-      sequelize.query("NOTIFY stats_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
     realtime.broadcast('match-stats-updated', {
       matchId: s.matchId || s.match_id,
       playerId: s.userId || s.user_id,
@@ -202,19 +203,15 @@ try {
   });
   MatchStatistics.addHook('afterUpdate', async (s: any) => {
     try { invalidateServerCache('/players'); invalidateServerCache('/world-ranking'); invalidateServerCache('/matches'); } catch { }
-    try { clearPlayerCaches(); } catch { }
+    try { clearPlayerCaches({ userIds: [s.userId || s.user_id] }); } catch { }
     try {
-      const match = await Match.findByPk(s.match_id || s.matchId, { attributes: ['leagueId'] });
-      if (match && match.leagueId) {
-        clearLeagueCompletionCache(match.leagueId);
+      const leagueId = await leagueIdForMatch(String(s.match_id || s.matchId || ''));
+      if (leagueId) {
+        clearLeagueCompletionCache(leagueId);
       }
     } catch (err) {
       console.error('Failed to invalidate league completion cache on match statistics update:', err);
     }
-    try {
-      const payload = JSON.stringify({ matchId: s.matchId || s.match_id, playerId: s.userId || s.user_id, action: 'updated' });
-      sequelize.query("NOTIFY stats_updates, '" + payload.replace(/'/g, "''") + "'");
-    } catch { }
     realtime.broadcast('match-stats-updated', {
       matchId: s.matchId || s.match_id,
       playerId: s.userId || s.user_id,
