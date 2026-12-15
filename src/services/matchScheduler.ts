@@ -3,6 +3,7 @@ import sequelize from '../config/database';
 import Match from '../models/Match';
 import Notification from '../models/Notification';
 import { notifyMatchReminder, notifyStatsReminder } from './pushNotifications';
+import { debugLog } from '../utils/debugLog';
 
 // Track which matches have already been notified to avoid duplicate notifications
 const notifiedMatches = new Set<string>();
@@ -52,7 +53,7 @@ const withDbReconnectRetry = async <T>(label: string, operation: () => Promise<T
  */
 export async function checkEndedMatches() {
   if (schedulerRunInProgress) {
-    console.log('[Scheduler] Skipping checkEndedMatches: previous run still in progress');
+    debugLog('[Scheduler] Skipping checkEndedMatches: previous run still in progress');
     return;
   }
 
@@ -60,7 +61,7 @@ export async function checkEndedMatches() {
 
   try {
     const now = new Date();
-    console.log('[Scheduler] Checking for ended matches at:', now.toISOString());
+    debugLog('[Scheduler] Checking for ended matches at:', now.toISOString());
 
     // Find SCHEDULED matches that have ended (end time has passed)
     const scheduledEndedMatches = await withDbReconnectRetry('load scheduled-ended matches', () =>
@@ -94,12 +95,17 @@ export async function checkEndedMatches() {
       }
     }
 
-    // Find all ended matches for notification (both newly updated and already RESULT_UPLOADED/RESULT_PUBLISHED)
+    // Find ended matches for notification (both newly updated and already
+    // RESULT_UPLOADED/RESULT_PUBLISHED). Windowed to the last 48h: older
+    // matches were notified long ago, and scanning full history every
+    // minute was the scheduler's main cost as data grew.
+    const endedWindowStart = new Date(now.getTime() - 48 * 60 * 60 * 1000);
     const endedMatches = await withDbReconnectRetry('load ended matches for notifications', () =>
       Match.findAll({
         where: {
           end: {
             [Op.lte]: now,
+            [Op.gte]: endedWindowStart,
           },
           status: {
             [Op.in]: ['RESULT_UPLOADED', 'RESULT_PUBLISHED'],
@@ -111,11 +117,34 @@ export async function checkEndedMatches() {
     );
 
     if (endedMatches.length === 0) {
-      console.log('[Scheduler] No ended matches found for notification');
+      debugLog('[Scheduler] No ended matches found for notification');
       return;
     }
 
-    console.log(`[Scheduler] Processing ${endedMatches.length} ended match(es) for notifications`);
+    debugLog(`[Scheduler] Processing ${endedMatches.length} ended match(es) for notifications`);
+
+    // Bulk-check which of these matches already have MATCH_ENDED
+    // notifications (one query instead of one JSONB lookup per match).
+    const pendingMatches = endedMatches.filter((m) => !m.archived && !notifiedMatches.has(m.id));
+    if (pendingMatches.length > 0) {
+      try {
+        const existingRows = await withDbReconnectRetry('bulk check MATCH_ENDED notifications', async () =>
+          (await sequelize.query(
+            `SELECT DISTINCT meta->>'matchId' AS "matchId" FROM notifications
+              WHERE type = 'MATCH_ENDED' AND meta->>'matchId' IN (:matchIds)`,
+            {
+              replacements: { matchIds: pendingMatches.map((m) => m.id) },
+              type: QueryTypes.SELECT,
+            }
+          )) as Array<{ matchId: string }>
+        );
+        existingRows.forEach((r) => {
+          if (r.matchId) notifiedMatches.add(String(r.matchId));
+        });
+      } catch (bulkErr) {
+        console.error('[Scheduler] Bulk MATCH_ENDED check failed; per-match checks will run:', bulkErr);
+      }
+    }
 
     for (const match of endedMatches) {
       if (match.archived) {
@@ -123,25 +152,6 @@ export async function checkEndedMatches() {
       }
 
       if (notifiedMatches.has(match.id)) {
-        continue;
-      }
-
-      // Check if we already sent notifications for this match
-      const existingNotification = await withDbReconnectRetry(
-        `check existing MATCH_ENDED notifications for ${match.id}`,
-        () =>
-          Notification.findOne({
-            where: {
-              type: 'MATCH_ENDED',
-              meta: {
-                matchId: match.id,
-              } as any,
-            },
-          })
-      );
-
-      if (existingNotification) {
-        notifiedMatches.add(match.id);
         continue;
       }
 
