@@ -47,16 +47,35 @@ class MemoryCache {
   /**
    * Generate cache key from request
    */
+  private isSharedPath(path: string): boolean {
+    return (
+      path.startsWith('/leaderboard') ||
+      path.startsWith('/world-ranking') ||
+      /\/player-averages$/.test(path) ||
+      /^\/players\/[^/]+\/(profile|career|achievements)$/.test(path)
+    );
+  }
+
   private getCacheKey(ctx: Context): string {
     const authHeader = String(ctx.request.get('Authorization') || '').trim();
+    const path = ctx.path;
+    const query = JSON.stringify(ctx.query);
+    // Shared data: one entry for all authenticated viewers instead of one
+    // computation per user. Unauthenticated requests keep their own scope
+    // so an authenticated payload is never served without a token.
+    if (authHeader && this.isSharedPath(path)) {
+      return `shared:${path}:${query}`;
+    }
     const authScope = authHeader
       ? crypto.createHash('sha1').update(authHeader).digest('hex')
       : 'public';
     const userId = ctx.state.user?.userId;
     const identityScope = userId ? `user:${userId}` : `auth:${authScope}`;
-    const path = ctx.path;
-    const query = JSON.stringify(ctx.query);
     return `${identityScope}:${path}:${query}`;
+  }
+
+  keyFor(ctx: Context): string {
+    return this.getCacheKey(ctx);
   }
 
   /**
@@ -102,7 +121,10 @@ class MemoryCache {
       this.cache.delete(key);
       return null;
     }
-    
+
+    // LRU touch
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     return entry;
   }
 
@@ -112,19 +134,20 @@ class MemoryCache {
   set(ctx: Context, data: any): void {
     const key = this.getCacheKey(ctx);
     
-    // Enforce max size (LRU-like behavior)
-    if (this.cache.size >= this.maxSize) {
+    if (this.cache.has(key)) this.cache.delete(key);
+    // Enforce max size (evict least-recently-used)
+    while (this.cache.size >= this.maxSize) {
       const firstKey = this.cache.keys().next().value;
-      if (firstKey) {
-        this.cache.delete(firstKey);
-      }
+      if (!firstKey) break;
+      this.cache.delete(firstKey);
     }
-    
+
     try {
-      // Use safe stringify to handle circular references
-      const safeData = JSON.parse(this.safeStringify(data));
-      
-      const hash = crypto.createHash('sha1').update(JSON.stringify(safeData)).digest('hex');
+      // Stringify once: the same string is parsed for storage and hashed
+      // for the ETag (previously the payload was stringified twice).
+      const serialized = this.safeStringify(data);
+      const safeData = JSON.parse(serialized);
+      const hash = crypto.createHash('sha1').update(serialized).digest('hex');
       this.cache.set(key, {
         data: safeData,
         timestamp: Date.now(),
@@ -255,20 +278,49 @@ export const cacheMiddleware = async (ctx: Context, next: Next) => {
     return; // Skip next(), return immediately
   }
 
-  // Cache miss - proceed with request
-  await next();
-
-  // Cache successful responses
-  if (ctx.status === 200 && ctx.body) {
-    cache.set(ctx, ctx.body);
-    ctx.set('X-Cache', 'MISS');
-    // Add ETag for client-side conditional requests
+  // Cache miss. Coalesce concurrent misses for the same key: the first
+  // request computes, the rest wait and then serve the cached entry
+  // instead of all running the same heavy query at once.
+  const key = cache.keyFor(ctx);
+  const inFlight = inFlightRequests.get(key);
+  if (inFlight) {
+    await inFlight.catch(() => undefined);
     const entry = cache.get(ctx);
-    if (entry?.etag) {
-      ctx.set('ETag', entry.etag);
+    if (entry) {
+      ctx.status = 200;
+      ctx.body = entry.data;
+      ctx.set('X-Cache', 'HIT');
+      ctx.set('X-Cache-Age', `${Math.floor((Date.now() - entry.timestamp) / 1000)}s`);
+      Object.entries(entry.headers).forEach(([k, v]) => ctx.set(k, v));
+      return;
     }
+    // Leader produced nothing cacheable: fall through and compute ourselves.
+  }
+
+  let release!: () => void;
+  const leaderPromise = new Promise<void>((resolve) => { release = resolve; });
+  inFlightRequests.set(key, leaderPromise);
+  try {
+    await next();
+
+    // Cache successful responses
+    if (ctx.status === 200 && ctx.body) {
+      cache.set(ctx, ctx.body);
+      ctx.set('X-Cache', 'MISS');
+      // Add ETag for client-side conditional requests
+      const entry = cache.get(ctx);
+      if (entry?.etag) {
+        ctx.set('ETag', entry.etag);
+      }
+    }
+  } finally {
+    inFlightRequests.delete(key);
+    release();
   }
 };
+
+// Concurrent cache-miss coalescing registry (key -> leader completion)
+const inFlightRequests = new Map<string, Promise<void>>();
 
 /**
  * Export cache instance for manual invalidation
