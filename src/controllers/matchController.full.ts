@@ -12,6 +12,7 @@ import { checkAndCompleteLeagueAfterMatch, isLeagueLocked, invalidateLeagueCompl
 import { calculateAndAwardXPAchievements } from '../utils/xpAchievementsEngine';
 import { calculateAndSaveLeaguePlayerRanks } from '../services/leagueRankService';
 import { notifyStatsReminder } from '../services/pushNotifications';
+import { debugLog } from '../utils/debugLog';
 
 const { Match, Vote, User, MatchStatistics, League, MatchGuest, MatchAvailability } = models;
 
@@ -761,8 +762,61 @@ async function getTeamResultForUserInMatch(
   return null;
 }
 
+// Pure XP computation for one player in one match. Extracted so the exact
+// same math can be unit-tested; recalculateMatchXPForCurrentState feeds it
+// bulk-loaded data. Behaviour is identical to the previous inline version.
+export function computeMatchXpAward(input: {
+  teamResult: 'win' | 'draw' | 'lose' | null;
+  goals: number;
+  assists: number;
+  cleanSheets: number;
+  motmVoteCount: number;
+  isMotmWinner: boolean;
+  isDefensivePick: boolean;
+  isMentalityPick: boolean;
+}): number {
+  const { teamResult } = input;
+  let nextAwarded = 0;
+  if (teamResult === 'win') nextAwarded += xpPointsTable.winningTeam;
+  else if (teamResult === 'draw') nextAwarded += xpPointsTable.draw;
+  else if (teamResult === 'lose') nextAwarded += xpPointsTable.losingTeam;
+
+  if (teamResult) {
+    nextAwarded += input.goals * (teamResult === 'win' ? xpPointsTable.goal.win : xpPointsTable.goal.lose);
+    nextAwarded += input.assists * (teamResult === 'win' ? xpPointsTable.assist.win : xpPointsTable.assist.lose);
+    nextAwarded += input.cleanSheets * xpPointsTable.cleanSheet;
+    nextAwarded += input.motmVoteCount * (teamResult === 'win' ? xpPointsTable.motmVote.win : xpPointsTable.motmVote.lose);
+    if (input.isMotmWinner) {
+      nextAwarded += teamResult === 'win' ? xpPointsTable.motm.win : xpPointsTable.motm.lose;
+    }
+    if (input.isDefensivePick) {
+      nextAwarded += teamResult === 'win' ? xpPointsTable.defensiveImpact.win : xpPointsTable.defensiveImpact.lose;
+    }
+    if (input.isMentalityPick) {
+      nextAwarded += teamResult === 'win' ? xpPointsTable.mentality.win : xpPointsTable.mentality.lose;
+    }
+  }
+
+  return Math.max(0, Math.round(nextAwarded));
+}
+
+// Run async work over items with bounded concurrency, preserving order of
+// completion-independent side effects (each item is independent).
+async function runWithConcurrency<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let index = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await fn(current);
+    }
+  });
+  await Promise.all(workers);
+}
+
 // Recompute canonical XP for this match from current stats + votes + captain picks.
 // This keeps users.xp and match_statistics.xp_awarded in sync whenever votes/scores change.
+// Synchronous and immediate, exactly as before — but bulk-loaded and
+// bulk-written instead of hundreds of sequential per-player queries.
 export async function recalculateMatchXPForCurrentState(matchId: string, ensureUserIds: Array<string | null | undefined> = []): Promise<void> {
   const participantIds = new Set<string>(
     ensureUserIds
@@ -770,91 +824,118 @@ export async function recalculateMatchXPForCurrentState(matchId: string, ensureU
       .filter(Boolean)
   );
 
-  // Include all registered match participants so XP can be computed immediately
-  // even before individual stats rows are submitted.
-  const homeTeamUserIds = await sequelize.query<{ userId: string }>(
-    `SELECT DISTINCT "userId" FROM "UserHomeMatches" WHERE "matchId" = $1`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
-  const awayTeamUserIds = await sequelize.query<{ userId: string }>(
-    `SELECT DISTINCT "userId" FROM "UserAwayMatches" WHERE "matchId" = $1`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
-  homeTeamUserIds.forEach((u) => participantIds.add(String(u.userId)));
-  awayTeamUserIds.forEach((u) => participantIds.add(String(u.userId)));
-
-  // Include players from match_player_layouts
-  try {
-    const layoutUsers = await sequelize.query<{ userId: string }>(
-      `SELECT DISTINCT "userId" FROM match_player_layouts WHERE "matchId" = $1`,
+  // Bulk-load everything needed in parallel (previously ~6 sequential
+  // queries here, then 2-5 more per player inside the loop).
+  const [homeTeamUserIds, awayTeamUserIds, layoutUsers, existingStatsUsers, matchGuests, match] = await Promise.all([
+    sequelize.query<{ userId: string }>(
+      `SELECT DISTINCT "userId" FROM "UserHomeMatches" WHERE "matchId" = $1`,
       { bind: [matchId], type: QueryTypes.SELECT }
-    );
-    layoutUsers.forEach((u) => participantIds.add(String(u.userId)));
-  } catch {}
-
-  // Include any existing stats rows
-  try {
-    const existingStats = await sequelize.query<{ user_id: string }>(
+    ),
+    sequelize.query<{ userId: string }>(
+      `SELECT DISTINCT "userId" FROM "UserAwayMatches" WHERE "matchId" = $1`,
+      { bind: [matchId], type: QueryTypes.SELECT }
+    ),
+    sequelize.query<{ userId: string; team: string }>(
+      `SELECT "userId", team FROM match_player_layouts WHERE "matchId" = $1`,
+      { bind: [matchId], type: QueryTypes.SELECT }
+    ).catch(() => [] as Array<{ userId: string; team: string }>),
+    sequelize.query<{ user_id: string }>(
       `SELECT DISTINCT user_id FROM match_statistics WHERE match_id = $1`,
       { bind: [matchId], type: QueryTypes.SELECT }
-    );
-    existingStats.forEach((u) => participantIds.add(String(u.user_id)));
-  } catch {}
+    ).catch(() => [] as Array<{ user_id: string }>),
+    MatchGuest.findAll({ where: { matchId }, attributes: ['id', 'team'] as any }),
+    Match.findByPk(matchId, {
+      attributes: [
+        'id',
+        'leagueId',
+        'status',
+        'homeTeamGoals',
+        'awayTeamGoals',
+        'homeDefensiveImpactId',
+        'awayDefensiveImpactId',
+        'homeMentalityId',
+        'awayMentalityId'
+      ]
+    }),
+  ]);
 
-  // Also include guest mirror users so captain picks and base XP can apply consistently.
-  const matchGuests = await MatchGuest.findAll({ where: { matchId }, attributes: ['id'] as any });
-  const guestIds = (matchGuests || [])
-    .map((g: any) => String(g?.id || '').trim())
-    .filter(Boolean);
+  const homeIds = new Set(homeTeamUserIds.map((u) => String(u.userId)));
+  const awayIds = new Set(awayTeamUserIds.map((u) => String(u.userId)));
+  homeIds.forEach((id) => participantIds.add(id));
+  awayIds.forEach((id) => participantIds.add(id));
+  layoutUsers.forEach((u) => participantIds.add(String(u.userId)));
+  existingStatsUsers.forEach((u) => participantIds.add(String(u.user_id)));
+
+  // Guest mirror users (also needed for team resolution below)
+  const guestTeamById = new Map<string, string>();
+  (matchGuests || []).forEach((g: any) => {
+    const gid = String(g?.id || '').trim();
+    if (gid) guestTeamById.set(gid, normalizeTeam(g?.team));
+  });
+  const guestIds = Array.from(guestTeamById.keys());
+  const mirrorTeamByUserId = new Map<string, string>();
   if (guestIds.length > 0) {
     const guestMirrors = await User.findAll({
       where: {
         provider: 'guest',
         providerId: { [Op.in]: guestIds }
       } as any,
-      attributes: ['id']
+      attributes: ['id', 'providerId']
     } as any);
     (guestMirrors || []).forEach((u: any) => {
       const id = String(u?.id || '').trim();
-      if (id) participantIds.add(id);
+      if (!id) return;
+      participantIds.add(id);
+      const team = guestTeamById.get(String(u?.providerId || ''));
+      if (team) mirrorTeamByUserId.set(id, team);
     });
   }
 
-  // Ensure match_statistics records exist for all match participants & voted players
-  for (const uid of participantIds) {
+  // Ensure match_statistics records exist for all match participants &
+  // voted players — one bulk insert instead of one query per participant.
+  const participantList = Array.from(participantIds);
+  if (participantList.length > 0) {
     try {
+      const valuesSql = participantList
+        .map((_, i) => `(gen_random_uuid(), $1, $${i + 2}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NOW(), NOW())`)
+        .join(', ');
       await sequelize.query(
         `INSERT INTO match_statistics (
            id, match_id, user_id, goals, assists, clean_sheets, penalties,
            free_kicks, yellow_cards, red_cards, defence, impact, minutes_played,
            rating, xp_awarded, created_at, updated_at
          )
-         VALUES (
-           gen_random_uuid(), :matchId, :userId, 0, 0, 0, 0,
-           0, 0, 0, 0, 0, 0,
-           0, 0, NOW(), NOW()
-         )
+         VALUES ${valuesSql}
          ON CONFLICT (user_id, match_id) DO NOTHING`,
-        { replacements: { matchId, userId: uid } }
+        { bind: [matchId, ...participantList] }
       );
     } catch (insertErr) {
-      console.error(`Failed to ensure match_statistics row for user ${uid} in match ${matchId}:`, insertErr);
+      // Fall back to per-row inserts so one bad id cannot block the rest,
+      // exactly as the previous implementation behaved.
+      for (const uid of participantList) {
+        try {
+          await sequelize.query(
+            `INSERT INTO match_statistics (
+               id, match_id, user_id, goals, assists, clean_sheets, penalties,
+               free_kicks, yellow_cards, red_cards, defence, impact, minutes_played,
+               rating, xp_awarded, created_at, updated_at
+             )
+             VALUES (
+               gen_random_uuid(), :matchId, :userId, 0, 0, 0, 0,
+               0, 0, 0, 0, 0, 0,
+               0, 0, NOW(), NOW()
+             )
+             ON CONFLICT (user_id, match_id) DO NOTHING`,
+            { replacements: { matchId, userId: uid } }
+          );
+        } catch (rowErr) {
+          console.error(`Failed to ensure match_statistics row for user ${uid} in match ${matchId}:`, rowErr);
+        }
+      }
+      void insertErr;
     }
   }
 
-  const match = await Match.findByPk(matchId, {
-    attributes: [
-      'id',
-      'leagueId',
-      'status',
-      'homeTeamGoals',
-      'awayTeamGoals',
-      'homeDefensiveImpactId',
-      'awayDefensiveImpactId',
-      'homeMentalityId',
-      'awayMentalityId'
-    ]
-  });
   if (!match) return;
 
   const isFinalized =
@@ -870,41 +951,117 @@ export async function recalculateMatchXPForCurrentState(matchId: string, ensureU
   const homeGoals = Number(match.homeTeamGoals || 0);
   const awayGoals = Number(match.awayTeamGoals || 0);
 
-  const statsRows = await sequelize.query<{
-    user_id: string;
-    goals: number;
-    assists: number;
-    clean_sheets: number;
-    xp_awarded: number;
-  }>(
-    `SELECT
-       user_id,
-       COALESCE(goals, 0) AS goals,
-       COALESCE(assists, 0) AS assists,
-       COALESCE(clean_sheets, 0) AS clean_sheets,
-       COALESCE(xp_awarded, 0) AS xp_awarded
-     FROM match_statistics
-     WHERE match_id = $1`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
+  const [statsRows, allVotes] = await Promise.all([
+    sequelize.query<{
+      user_id: string;
+      goals: number;
+      assists: number;
+      clean_sheets: number;
+      xp_awarded: number;
+    }>(
+      `SELECT
+         user_id,
+         COALESCE(goals, 0) AS goals,
+         COALESCE(assists, 0) AS assists,
+         COALESCE(clean_sheets, 0) AS clean_sheets,
+         COALESCE(xp_awarded, 0) AS xp_awarded
+       FROM match_statistics
+       WHERE match_id = $1`,
+      { bind: [matchId], type: QueryTypes.SELECT }
+    ),
+    sequelize.query<{ votedForId: string; category: string | null }>(
+      `SELECT "votedForId", category FROM "Votes" WHERE "matchId" = $1`,
+      { bind: [matchId], type: QueryTypes.SELECT }
+    ),
+  ]);
 
   if (!statsRows.length) return;
 
-  const votes = await sequelize.query<{ votedForId: string }>(
-    `SELECT "votedForId" FROM "Votes" WHERE "matchId" = $1 AND (category IS NULL OR category = 'motm')`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
+  const motmVotes = allVotes.filter((v) => v.category === null || v.category === 'motm');
+  const defenceVotes = allVotes.filter((v) => v.category === 'defence');
+  const influenceVotes = allVotes.filter((v) => v.category === 'influence' || v.category === 'mentality');
+
+  // Batch-resolve every voted-for / captain-pick id in a few queries
+  // instead of 1-3 queries per vote. Semantics match
+  // resolveTargetUserIdForMatch: existing user -> itself; guest in this
+  // match -> its mirror user (created if missing); otherwise unresolved.
+  const rawIdsToResolve = new Set<string>();
+  [...motmVotes, ...defenceVotes, ...influenceVotes].forEach((v) => {
+    const vid = String(v.votedForId || '').trim();
+    if (vid) rawIdsToResolve.add(vid);
+  });
+  [
+    (match as any).homeDefensiveImpactId,
+    (match as any).awayDefensiveImpactId,
+    (match as any).homeMentalityId,
+    (match as any).awayMentalityId,
+  ].forEach((id) => {
+    const raw = String(id || '').trim();
+    if (raw) rawIdsToResolve.add(raw);
+  });
+
+  const resolvedByRawId = new Map<string, string | null>();
+  if (rawIdsToResolve.size > 0) {
+    const normalizedIds = Array.from(new Set(Array.from(rawIdsToResolve).map(normalizePlayerOrGuestId)));
+    const [existingUsers, guestsForResolve] = await Promise.all([
+      User.findAll({ where: { id: { [Op.in]: normalizedIds } } as any, attributes: ['id'] } as any)
+        .catch(() => [] as any[]),
+      (models as any).MatchGuest.findAll({
+        where: { id: { [Op.in]: normalizedIds }, matchId },
+        attributes: ['id', 'firstName', 'lastName']
+      }).catch(() => [] as any[]),
+    ]);
+    const existingUserIds = new Set((existingUsers || []).map((u: any) => String(u.id)));
+    const guestById = new Map<string, any>((guestsForResolve || []).map((g: any) => [String(g.id), g]));
+    const guestIdsToMirror = Array.from(guestById.keys()).filter((gid) => !existingUserIds.has(gid));
+    const mirrorByGuestId = new Map<string, string>();
+    if (guestIdsToMirror.length > 0) {
+      const mirrors = await User.findAll({
+        where: { provider: 'guest', providerId: { [Op.in]: guestIdsToMirror } } as any,
+        attributes: ['id', 'providerId']
+      } as any);
+      (mirrors || []).forEach((u: any) => mirrorByGuestId.set(String(u.providerId), String(u.id)));
+    }
+    for (const raw of rawIdsToResolve) {
+      const normalizedId = normalizePlayerOrGuestId(raw);
+      if (existingUserIds.has(normalizedId)) {
+        resolvedByRawId.set(raw, normalizedId);
+        continue;
+      }
+      const guest = guestById.get(normalizedId);
+      if (!guest) {
+        resolvedByRawId.set(raw, null);
+        continue;
+      }
+      const existingMirror = mirrorByGuestId.get(normalizedId);
+      if (existingMirror) {
+        resolvedByRawId.set(raw, existingMirror);
+        continue;
+      }
+      // Rare: create the guest mirror exactly as resolveTargetUserIdForMatch did.
+      try {
+        const created = await User.create({
+          email: `guest_${guest.id}@guest.local`,
+          firstName: String(guest.firstName || 'Guest'),
+          lastName: String(guest.lastName || 'Player'),
+          password: `guest:${String(guest.id)}`,
+          provider: 'guest',
+          providerId: String(guest.id),
+        } as any);
+        resolvedByRawId.set(raw, String(created.id));
+      } catch {
+        resolvedByRawId.set(raw, null);
+      }
+    }
+  }
+  const resolveId = (raw: string): string | null => resolvedByRawId.get(raw) ?? null;
 
   const voteCountByPlayer: Record<string, number> = {};
-  for (const v of votes) {
+  for (const v of motmVotes) {
     const vid = String(v.votedForId || '').trim();
     if (!vid) continue;
-    try {
-      const resolvedVid = await resolveTargetUserIdForMatch(vid, matchId);
-      voteCountByPlayer[resolvedVid] = (voteCountByPlayer[resolvedVid] || 0) + 1;
-    } catch {
-      voteCountByPlayer[vid] = (voteCountByPlayer[vid] || 0) + 1;
-    }
+    const resolvedVid = resolveId(vid) || vid;
+    voteCountByPlayer[resolvedVid] = (voteCountByPlayer[resolvedVid] || 0) + 1;
   }
 
   // Same tie-break behavior everywhere: highest votes, then lexical user id.
@@ -914,181 +1071,251 @@ export async function recalculateMatchXPForCurrentState(matchId: string, ensureU
   });
   const motmWinnerId = motmSorted.length > 0 && motmSorted[0][1] > 0 ? String(motmSorted[0][0]) : null;
 
-  // Defensive Impact votes from Votes table
-  const defenceVotes = await sequelize.query<{ votedForId: string }>(
-    `SELECT "votedForId" FROM "Votes" WHERE "matchId" = $1 AND category = 'defence'`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
-  const defenceVotedSet = new Set<string>();
-  for (const v of defenceVotes) {
-    if (v.votedForId) {
+  const buildPickSet = (votes: Array<{ votedForId: string }>): Set<string> => {
+    const set = new Set<string>();
+    for (const v of votes) {
+      if (!v.votedForId) continue;
       const vid = String(v.votedForId).trim();
-      defenceVotedSet.add(vid);
-      try {
-        const resolvedVid = await resolveTargetUserIdForMatch(vid, matchId);
-        if (resolvedVid) defenceVotedSet.add(resolvedVid);
-      } catch {}
+      if (!vid) continue;
+      set.add(vid);
+      const resolvedVid = resolveId(vid);
+      if (resolvedVid) set.add(resolvedVid);
     }
-  }
-
-  // Also include team-level captain picks from Match record as fallback
-  const addPickToSet = async (id: string | null | undefined, targetSet: Set<string>) => {
-    const raw = String(id || '').trim();
-    if (!raw) return;
-    targetSet.add(raw);
-    try {
-      const resolved = await resolveTargetUserIdForMatch(raw, matchId);
-      if (resolved) targetSet.add(resolved);
-    } catch {}
+    return set;
   };
 
+  const defenceVotedSet = buildPickSet(defenceVotes);
   if (defenceVotedSet.size === 0) {
-    await addPickToSet((match as any).homeDefensiveImpactId, defenceVotedSet);
-    await addPickToSet((match as any).awayDefensiveImpactId, defenceVotedSet);
+    [(match as any).homeDefensiveImpactId, (match as any).awayDefensiveImpactId].forEach((id) => {
+      const raw = String(id || '').trim();
+      if (!raw) return;
+      defenceVotedSet.add(raw);
+      const resolved = resolveId(raw);
+      if (resolved) defenceVotedSet.add(resolved);
+    });
   }
 
-  // Mentality / Influence votes from Votes table
-  const influenceVotes = await sequelize.query<{ votedForId: string }>(
-    `SELECT "votedForId" FROM "Votes" WHERE "matchId" = $1 AND (category = 'influence' OR category = 'mentality')`,
-    { bind: [matchId], type: QueryTypes.SELECT }
-  );
-  const influenceVotedSet = new Set<string>();
-  for (const v of influenceVotes) {
-    if (v.votedForId) {
-      const vid = String(v.votedForId).trim();
-      influenceVotedSet.add(vid);
-      try {
-        const resolvedVid = await resolveTargetUserIdForMatch(vid, matchId);
-        if (resolvedVid) influenceVotedSet.add(resolvedVid);
-      } catch {}
+  const influenceVotedSet = buildPickSet(influenceVotes);
+  if (influenceVotedSet.size === 0) {
+    [(match as any).homeMentalityId, (match as any).awayMentalityId].forEach((id) => {
+      const raw = String(id || '').trim();
+      if (!raw) return;
+      influenceVotedSet.add(raw);
+      const resolved = resolveId(raw);
+      if (resolved) influenceVotedSet.add(resolved);
+    });
+  }
+
+  // Team lookup from bulk-loaded data, same precedence as
+  // getPlayerTeamForMatch: home list, away list, layout, guest mirror,
+  // direct guest id.
+  const layoutTeamByUserId = new Map<string, string>();
+  layoutUsers.forEach((u) => {
+    const t = String(u.team || '').toLowerCase();
+    if (t === 'home' || t === 'away') layoutTeamByUserId.set(String(u.userId), t);
+  });
+  const teamForUser = (userId: string): 'home' | 'away' | null => {
+    if (homeIds.has(userId)) return 'home';
+    if (awayIds.has(userId)) return 'away';
+    const layoutTeam = layoutTeamByUserId.get(userId);
+    if (layoutTeam === 'home' || layoutTeam === 'away') return layoutTeam;
+    const mirrorTeam = mirrorTeamByUserId.get(userId);
+    if (mirrorTeam === 'home' || mirrorTeam === 'away') return mirrorTeam;
+    const directGuestTeam = guestTeamById.get(userId);
+    if (directGuestTeam === 'home' || directGuestTeam === 'away') return directGuestTeam;
+    return null;
+  };
+  const teamResultForUser = (userId: string): 'win' | 'draw' | 'lose' | null => {
+    const team = teamForUser(userId);
+    if (!team) return null;
+    if (homeGoals === awayGoals) return 'draw';
+    if (team === 'home') return homeGoals > awayGoals ? 'win' : 'lose';
+    return awayGoals > homeGoals ? 'win' : 'lose';
+  };
+
+  // Compute every player's new award in memory first.
+  interface AwardChange {
+    userId: string;
+    prevAwarded: number;
+    nextAwarded: number;
+    action: 'update' | 'zero' | 'delete' | 'none';
+  }
+  const changes: AwardChange[] = [];
+  for (const row of statsRows) {
+    const userId = String(row.user_id);
+    const goals = Math.max(0, Number(row.goals) || 0);
+    const assists = Math.max(0, Number(row.assists) || 0);
+    const cleanSheets = Math.max(0, Number(row.clean_sheets) || 0);
+    const prevAwarded = Math.max(0, Number(row.xp_awarded) || 0);
+    const teamResult = teamResultForUser(userId);
+
+    const nextAwarded = computeMatchXpAward({
+      teamResult,
+      goals,
+      assists,
+      cleanSheets,
+      motmVoteCount: voteCountByPlayer[userId] || 0,
+      isMotmWinner: !!motmWinnerId && motmWinnerId === userId,
+      isDefensivePick: defenceVotedSet.has(userId),
+      isMentalityPick: influenceVotedSet.has(userId),
+    });
+
+    if (nextAwarded === prevAwarded && teamResult) {
+      changes.push({ userId, prevAwarded, nextAwarded, action: 'none' });
+    } else if (!teamResult) {
+      changes.push({
+        userId,
+        prevAwarded,
+        nextAwarded,
+        action: goals === 0 && assists === 0 ? 'delete' : 'zero',
+      });
+    } else {
+      changes.push({ userId, prevAwarded, nextAwarded, action: 'update' });
     }
   }
-
-  if (influenceVotedSet.size === 0) {
-    await addPickToSet((match as any).homeMentalityId, influenceVotedSet);
-    await addPickToSet((match as any).awayMentalityId, influenceVotedSet);
-  }
-
 
   const tx = await sequelize.transaction();
   try {
-    for (const row of statsRows) {
-      const userId = String(row.user_id);
-      const goals = Math.max(0, Number(row.goals) || 0);
-      const assists = Math.max(0, Number(row.assists) || 0);
-      const cleanSheets = Math.max(0, Number(row.clean_sheets) || 0);
-      const prevAwarded = Math.max(0, Number(row.xp_awarded) || 0);
+    const updates = changes.filter((c) => c.action === 'update');
+    const zeroes = changes.filter((c) => c.action === 'zero');
+    const deletes = changes.filter((c) => c.action === 'delete');
 
-      const teamResult = await getTeamResultForUserInMatch(userId, matchId, homeGoals, awayGoals);
-
-      let nextAwarded = 0;
-      if (teamResult === 'win') nextAwarded += xpPointsTable.winningTeam;
-      else if (teamResult === 'draw') nextAwarded += xpPointsTable.draw;
-      else if (teamResult === 'lose') nextAwarded += xpPointsTable.losingTeam;
-
-      if (teamResult) {
-        nextAwarded += goals * (teamResult === 'win' ? xpPointsTable.goal.win : xpPointsTable.goal.lose);
-        nextAwarded += assists * (teamResult === 'win' ? xpPointsTable.assist.win : xpPointsTable.assist.lose);
-        nextAwarded += cleanSheets * xpPointsTable.cleanSheet;
-
-        const voteCount = voteCountByPlayer[userId] || 0;
-        nextAwarded += voteCount * (teamResult === 'win' ? xpPointsTable.motmVote.win : xpPointsTable.motmVote.lose);
-
-        if (motmWinnerId && motmWinnerId === userId) {
-          nextAwarded += teamResult === 'win' ? xpPointsTable.motm.win : xpPointsTable.motm.lose;
-        }
-
-        const isDefensivePick = defenceVotedSet.has(userId);
-        if (isDefensivePick) {
-          nextAwarded += teamResult === 'win' ? xpPointsTable.defensiveImpact.win : xpPointsTable.defensiveImpact.lose;
-        }
-
-        const isMentalityPick = influenceVotedSet.has(userId);
-        if (isMentalityPick) {
-          nextAwarded += teamResult === 'win' ? xpPointsTable.mentality.win : xpPointsTable.mentality.lose;
-        }
-      }
-
-      nextAwarded = Math.max(0, Math.round(nextAwarded));
-      if (nextAwarded === prevAwarded && teamResult) continue;
-
-      if (!teamResult) {
-        if (goals === 0 && assists === 0) {
-          await sequelize.query(
-            `DELETE FROM match_statistics WHERE match_id = $1 AND user_id = $2`,
-            { bind: [matchId, userId], transaction: tx }
-          );
-        } else {
-          await sequelize.query(
-            `UPDATE match_statistics SET xp_awarded = 0, updated_at = NOW() WHERE match_id = $1 AND user_id = $2`,
-            { bind: [matchId, userId], transaction: tx }
-          );
-        }
-      } else {
-        await sequelize.query(
-          `UPDATE match_statistics SET xp_awarded = $1, updated_at = NOW() WHERE match_id = $2 AND user_id = $3`,
-          { bind: [nextAwarded, matchId, userId], transaction: tx }
-        );
-      }
-
-      const userRow = await sequelize.query<{ xp: number }>(
-        `SELECT xp FROM users WHERE id = $1 FOR UPDATE`,
-        { bind: [userId], type: QueryTypes.SELECT, transaction: tx }
+    if (updates.length > 0) {
+      const valuesSql = updates.map((_, i) => `($${i * 2 + 2}::uuid, $${i * 2 + 3}::int)`).join(', ');
+      const bind: any[] = [matchId];
+      updates.forEach((c) => bind.push(c.userId, c.nextAwarded));
+      await sequelize.query(
+        `UPDATE match_statistics ms
+            SET xp_awarded = v.xp, updated_at = NOW()
+           FROM (VALUES ${valuesSql}) AS v(user_id, xp)
+          WHERE ms.match_id = $1 AND ms.user_id = v.user_id`,
+        { bind, transaction: tx }
       );
-      if (userRow.length > 0) {
-        const currentXP = Math.max(0, Number(userRow[0].xp) || 0);
-        const delta = nextAwarded - prevAwarded;
+    }
+    if (zeroes.length > 0) {
+      await sequelize.query(
+        `UPDATE match_statistics SET xp_awarded = 0, updated_at = NOW()
+          WHERE match_id = $1 AND user_id IN (:userIds)`,
+        { replacements: { matchId, userIds: zeroes.map((c) => c.userId) }, transaction: tx }
+      );
+    }
+    if (deletes.length > 0) {
+      await sequelize.query(
+        `DELETE FROM match_statistics WHERE match_id = $1 AND user_id IN (:userIds)`,
+        { replacements: { matchId, userIds: deletes.map((c) => c.userId) }, transaction: tx }
+      );
+    }
+
+    // Apply XP deltas to users.xp. Lock all affected user rows in one
+    // query (ordered to avoid deadlocks), compute clamped totals in JS
+    // exactly as before, then one bulk update.
+    const deltaChanges = changes.filter((c) => c.action !== 'none');
+    if (deltaChanges.length > 0) {
+      const userRows = await sequelize.query<{ id: string; xp: number }>(
+        `SELECT id, xp FROM users WHERE id IN (:userIds) ORDER BY id FOR UPDATE`,
+        {
+          replacements: { userIds: deltaChanges.map((c) => c.userId) },
+          type: QueryTypes.SELECT,
+          transaction: tx,
+        }
+      );
+      const currentXpByUser = new Map(userRows.map((r) => [String(r.id), Math.max(0, Number(r.xp) || 0)]));
+      const userUpdates: Array<{ userId: string; finalXP: number }> = [];
+      for (const c of deltaChanges) {
+        if (!currentXpByUser.has(c.userId)) continue;
+        const currentXP = currentXpByUser.get(c.userId)!;
+        const delta = c.nextAwarded - c.prevAwarded;
         const finalXP = Math.max(0, currentXP + delta);
         if (finalXP !== currentXP) {
-          await sequelize.query(
-            `UPDATE users SET xp = $1, "updatedAt" = NOW() WHERE id = $2`,
-            { bind: [finalXP, userId], transaction: tx }
-          );
-          console.log(`⚡ Awarded XP to user ${userId}: prev=${prevAwarded}, next=${nextAwarded}, delta=${delta}, currentXP=${currentXP} -> newXP=${finalXP}`);
+          userUpdates.push({ userId: c.userId, finalXP });
+          debugLog(`⚡ Awarded XP to user ${c.userId}: prev=${c.prevAwarded}, next=${c.nextAwarded}, delta=${delta}, currentXP=${currentXP} -> newXP=${finalXP}`);
         }
+      }
+      if (userUpdates.length > 0) {
+        const valuesSql = userUpdates.map((_, i) => `($${i * 2 + 1}::uuid, $${i * 2 + 2}::int)`).join(', ');
+        const bind: any[] = [];
+        userUpdates.forEach((u) => bind.push(u.userId, u.finalXP));
+        await sequelize.query(
+          `UPDATE users u
+              SET xp = v.xp, "updatedAt" = NOW()
+             FROM (VALUES ${valuesSql}) AS v(id, xp)
+            WHERE u.id = v.id`,
+          { bind, transaction: tx }
+        );
       }
     }
 
     await tx.commit();
-
-    // Automatically sync achievements & award badges for all participants
-    for (const row of statsRows) {
-      const uid = String(row.user_id);
-      try {
-        await calculateAndAwardXPAchievements(uid, match.leagueId);
-      } catch (achErr) {
-        console.error(`Failed to sync achievements for user ${uid} after match XP recalculation:`, achErr);
-      }
-    }
-
-    // Invalidate caches for all participants so updated XP shows immediately
-    for (const row of statsRows) {
-      const uid = String(row.user_id);
-      try {
-        cache.del(`auth_data_${uid}_ultra_fast`);
-        cache.del(`auth_status_${uid}_fast`);
-        cache.del(`user_leagues_${uid}`);
-        cache.del(`user_achievements_${uid}`);
-        cache.del(`user_global_stats_${uid}`);
-        cache.clearPattern(`player_trophies_${uid}`);
-      } catch {}
-    }
-    cache.del(`match_${matchId}`);
-    if (match.leagueId) {
-      cache.clearPattern(`league_${match.leagueId}`);
-      cache.clearPattern(`matches_league_${match.leagueId}`);
-    }
-    cache.clearPattern('leaderboard_');
-    cache.clearPattern('trophy_room_');
-    cache.clearPattern('achievements:');
-    cache.clearPattern('career_dashboard_');
-    cache.clearPattern('player_profile_');
   } catch (err) {
     await tx.rollback();
     throw err;
   }
-}
 
+  // Automatically sync achievements & award badges for all participants.
+  // Same synchronous completion as before, but players run with bounded
+  // concurrency instead of one-after-another.
+  await runWithConcurrency(statsRows, 5, async (row) => {
+    const uid = String(row.user_id);
+    try {
+      await calculateAndAwardXPAchievements(uid, match.leagueId);
+    } catch (achErr) {
+      console.error(`Failed to sync achievements for user ${uid} after match XP recalculation:`, achErr);
+    }
+  });
+
+  // Invalidate caches so updated XP shows immediately — scoped to this
+  // league and its members instead of wiping every user's entries.
+  // League members are included because their 'all leagues' career /
+  // trophy / achievements aggregates contain this league's data.
+  const affectedUserIds = new Set<string>(statsRows.map((r) => String(r.user_id)));
+  if (match.leagueId) {
+    try {
+      const memberRows = await sequelize.query<{ userId: string }>(
+        `SELECT "userId" FROM "LeagueMember" WHERE "leagueId" = $1`,
+        { bind: [match.leagueId], type: QueryTypes.SELECT }
+      );
+      memberRows.forEach((r) => affectedUserIds.add(String(r.userId)));
+    } catch {}
+  }
+  for (const row of statsRows) {
+    const uid = String(row.user_id);
+    try {
+      cache.del(`auth_data_${uid}_ultra_fast`);
+      cache.del(`auth_status_${uid}_fast`);
+      cache.del(`user_leagues_${uid}`);
+      cache.del(`user_achievements_${uid}`);
+      cache.del(`user_global_stats_${uid}`);
+      cache.clearPattern(`player_trophies_${uid}`);
+    } catch {}
+  }
+  cache.del(`match_${matchId}`);
+  if (match.leagueId) {
+    cache.clearPattern(`league_${match.leagueId}`);
+    cache.clearPattern(`matches_league_${match.leagueId}`);
+  }
+  const leagueIdStr = match.leagueId ? String(match.leagueId) : '';
+  const scopedPrefixes = ['trophy_room_', 'career_dashboard_', 'player_profile_', 'achievements:'];
+  cache.clearWhere((key) => {
+    if (key.startsWith('leaderboard_')) {
+      // League leaderboards for this league + global ('all') leaderboards
+      return (leagueIdStr !== '' && key.includes(leagueIdStr)) || key.includes('_all_');
+    }
+    if (!scopedPrefixes.some((prefix) => key.startsWith(prefix))) return false;
+    if (leagueIdStr !== '' && key.includes(leagueIdStr)) return true;
+    for (const uid of affectedUserIds) {
+      if (key.includes(uid)) return true;
+    }
+    return false;
+  });
+  // Response-cache (memoryCache) entries embed league/player ids in the
+  // path or query, so the same scoping applies there.
+  try {
+    if (leagueIdStr) invalidateMemoryCache(leagueIdStr);
+    for (const row of statsRows) {
+      invalidateMemoryCache(String(row.user_id));
+    }
+  } catch {}
+}
 // Vote for MOTM
 export const voteForMotm = async (ctx: Context) => {
   const currentVoterId = ctx.state.user?.userId || ctx.state.user?.id;
@@ -1408,10 +1635,10 @@ export const updateMatchGoals = async (ctx: Context) => {
 
     if (match.leagueId) {
       try {
-        await calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId);
-        if (match.seasonId) {
-          await calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId);
-        }
+        await Promise.all([
+          calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId),
+          ...(match.seasonId ? [calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId)] : []),
+        ]);
       } catch (rankErr) {
         console.error('Failed to update league player ranks after score update:', rankErr);
       }
@@ -1641,10 +1868,10 @@ export const confirmMatchResult = async (ctx: Context) => {
 
       if (match.leagueId) {
         try {
-          await calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId);
-          if (match.seasonId) {
-            await calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId);
-          }
+          await Promise.all([
+            calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId),
+            ...(match.seasonId ? [calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId)] : []),
+          ]);
         } catch (rankErr) {
           console.error('Failed to update league player ranks on captain confirmation:', rankErr);
         }
@@ -2230,10 +2457,10 @@ If you believe the score is incorrect, please contact the League Admin.`;
 
     if (match.leagueId) {
       try {
-        await calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId);
-        if (match.seasonId) {
-          await calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId);
-        }
+        await Promise.all([
+          calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, matchId),
+          ...(match.seasonId ? [calculateAndSaveLeaguePlayerRanks(match.leagueId, null, matchId)] : []),
+        ]);
       } catch (rankErr) {
         console.error('Failed to update league player ranks after stats submission:', rankErr);
       }
@@ -2901,10 +3128,10 @@ export const updateMatch = async (ctx: Context) => {
 
       if (match.leagueId) {
         try {
-          await calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, id);
-          if (match.seasonId) {
-            await calculateAndSaveLeaguePlayerRanks(match.leagueId, null, id);
-          }
+          await Promise.all([
+            calculateAndSaveLeaguePlayerRanks(match.leagueId, match.seasonId || null, id),
+            ...(match.seasonId ? [calculateAndSaveLeaguePlayerRanks(match.leagueId, null, id)] : []),
+          ]);
         } catch (rankErr) {
           console.error('Failed to update league player ranks after match edit:', rankErr);
         }
