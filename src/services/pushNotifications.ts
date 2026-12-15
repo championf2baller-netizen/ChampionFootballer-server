@@ -233,6 +233,7 @@ function getMessagingClient(): any | null {
         return null;
       }
       initializeApp({ credential: cert(serviceAccount) });
+      console.log(`[Push] Firebase initialized for project ${serviceAccount.projectId}`);
     }
     firebaseState = 'ready';
     return getMessaging();
@@ -416,10 +417,16 @@ async function deliverPush(
       where: { user_id: userId },
       attributes: ['token'],
     });
-    if (devices.length === 0) return true;
+    if (devices.length === 0) {
+      console.log(`[Push] No registered devices for user ${userId} (${payload.type}); skipping`);
+      return true;
+    }
 
     const messaging = getMessagingClient();
-    if (!messaging) return true;
+    if (!messaging) {
+      console.warn(`[Push] Firebase not configured; cannot send ${payload.type} to user ${userId}`);
+      return true;
+    }
 
     const tokens = devices.map((d: any) => d.token);
 
@@ -449,6 +456,9 @@ async function deliverPush(
         console.warn(`[Push] FCM send failed for user ${userId}:`, code || res.error.message);
       }
     });
+    console.log(
+      `[Push] Sent ${payload.type} to user ${userId}: ${response.successCount} ok, ${response.failureCount} failed`
+    );
     if (deadTokens.length > 0) {
       await DeviceToken.destroy({ where: { token: deadTokens } });
     }
