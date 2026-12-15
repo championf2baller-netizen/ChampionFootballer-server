@@ -3,6 +3,8 @@
 // Smart updates: cache.updateArray(key, newItem, idField, ttlSeconds)
 // Default TTL for all endpoints is now 15 minutes (900 seconds) for MAXIMUM SPEED
 
+import { debugLog } from './debugLog';
+
 interface CacheEntry<T> {
   value: T;
   expiresAt: number;
@@ -12,35 +14,46 @@ interface CacheEntry<T> {
 
 
 class SuperFastCache {
-  private store: Record<string, CacheEntry<any>> = {};
+  private store: Map<string, CacheEntry<any>> = new Map();
   private hitStats: Record<string, number> = {};
   private missStats: Record<string, number> = {};
+  private maxSize: number = 1000;
 
   get<T>(key: string): T | undefined {
-    const entry = this.store[key];
+    const entry = this.store.get(key);
     if (!entry) {
       this.missStats[key] = (this.missStats[key] || 0) + 1;
       return undefined;
     }
     if (Date.now() > entry.expiresAt) {
-      delete this.store[key];
+      this.store.delete(key);
       this.missStats[key] = (this.missStats[key] || 0) + 1;
       return undefined;
     }
     entry.hits++;
     this.hitStats[key] = (this.hitStats[key] || 0) + 1;
-    console.log(`⚡ CACHE HIT [${key}] - hits: ${entry.hits}, age: ${Math.floor((Date.now() - entry.createdAt) / 1000)}s`);
+    // LRU touch: move to most-recently-used end
+    this.store.delete(key);
+    this.store.set(key, entry);
+    debugLog(`⚡ CACHE HIT [${key}] - hits: ${entry.hits}, age: ${Math.floor((Date.now() - entry.createdAt) / 1000)}s`);
     return entry.value;
   }
 
   set<T>(key: string, value: T, ttlSeconds: number = 900) { // Default 15 min for speed
-    this.store[key] = {
+    if (this.store.has(key)) this.store.delete(key);
+    // Bound memory: evict least-recently-used entries beyond maxSize
+    while (this.store.size >= this.maxSize) {
+      const oldest = this.store.keys().next().value;
+      if (!oldest) break;
+      this.store.delete(oldest);
+    }
+    this.store.set(key, {
       value,
       expiresAt: Date.now() + ttlSeconds * 1000,
       hits: 0,
       createdAt: Date.now()
-    };
-    console.log(`💾 CACHE SET [${key}] - TTL: ${ttlSeconds}s`);
+    });
+    debugLog(`💾 CACHE SET [${key}] - TTL: ${ttlSeconds}s`);
   }
 
   // Smart update for array-based caches (leagues, matches, players, etc.)
@@ -51,10 +64,10 @@ class SuperFastCache {
       const index = existing.data.findIndex((item: any) => item.id === newItem.id);
       if (index !== -1) {
         existing.data[index] = { ...existing.data[index], ...newItem };
-        console.log(`🔄 Updated existing item in cache: ${key} - ${newItem.id}`);
+        debugLog(`🔄 Updated existing item in cache: ${key} - ${newItem.id}`);
       } else {
         existing.data.unshift(newItem); // Add to beginning
-        console.log(`➕ Added new item to cache: ${key} - ${newItem.id}`);
+        debugLog(`➕ Added new item to cache: ${key} - ${newItem.id}`);
       }
       this.set(key, existing, ttlSeconds);
     } else if (existing && existing.success && Array.isArray(existing.leagues)) {
@@ -62,10 +75,10 @@ class SuperFastCache {
       const index = existing.leagues.findIndex((item: any) => item.id === newItem.id);
       if (index !== -1) {
         existing.leagues[index] = { ...existing.leagues[index], ...newItem };
-        console.log(`🔄 Updated existing league in cache: ${key} - ${newItem.id}`);
+        debugLog(`🔄 Updated existing league in cache: ${key} - ${newItem.id}`);
       } else {
         existing.leagues.unshift(newItem);
-        console.log(`➕ Added new league to cache: ${key} - ${newItem.id}`);
+        debugLog(`➕ Added new league to cache: ${key} - ${newItem.id}`);
       }
       this.set(key, existing, ttlSeconds);
     } else if (existing && existing.success && Array.isArray(existing.matches)) {
@@ -73,10 +86,10 @@ class SuperFastCache {
       const index = existing.matches.findIndex((item: any) => item.id === newItem.id);
       if (index !== -1) {
         existing.matches[index] = { ...existing.matches[index], ...newItem };
-        console.log(`🔄 Updated existing match in cache: ${key} - ${newItem.id}`);
+        debugLog(`🔄 Updated existing match in cache: ${key} - ${newItem.id}`);
       } else {
         existing.matches.unshift(newItem);
-        console.log(`➕ Added new match to cache: ${key} - ${newItem.id}`);
+        debugLog(`➕ Added new match to cache: ${key} - ${newItem.id}`);
       }
       this.set(key, existing, ttlSeconds);
     } else if (existing && existing.success && Array.isArray(existing.players)) {
@@ -84,14 +97,14 @@ class SuperFastCache {
       const index = existing.players.findIndex((item: any) => item.id === newItem.id);
       if (index !== -1) {
         existing.players[index] = { ...existing.players[index], ...newItem };
-        console.log(`🔄 Updated existing player in cache: ${key} - ${newItem.id}`);
+        debugLog(`🔄 Updated existing player in cache: ${key} - ${newItem.id}`);
       } else {
         existing.players.unshift(newItem);
-        console.log(`➕ Added new player to cache: ${key} - ${newItem.id}`);
+        debugLog(`➕ Added new player to cache: ${key} - ${newItem.id}`);
       }
       this.set(key, existing, ttlSeconds);
     } else {
-      console.log(`📝 No existing cache found for: ${key}, creating new one`);
+      debugLog(`📝 No existing cache found for: ${key}, creating new one`);
       this.set(key, { success: true, data: [newItem] }, ttlSeconds);
     }
   }
@@ -102,19 +115,19 @@ class SuperFastCache {
     if (existing && existing.success && Array.isArray(existing.data)) {
       existing.data = existing.data.filter((item: any) => item.id !== itemId);
       this.set(key, existing, ttlSeconds);
-      console.log(`🗑️ Removed item from cache: ${key} - ${itemId}`);
+      debugLog(`🗑️ Removed item from cache: ${key} - ${itemId}`);
     } else if (existing && existing.success && Array.isArray(existing.leagues)) {
       existing.leagues = existing.leagues.filter((item: any) => item.id !== itemId);
       this.set(key, existing, ttlSeconds);
-      console.log(`🗑️ Removed league from cache: ${key} - ${itemId}`);
+      debugLog(`🗑️ Removed league from cache: ${key} - ${itemId}`);
     } else if (existing && existing.success && Array.isArray(existing.matches)) {
       existing.matches = existing.matches.filter((item: any) => item.id !== itemId);
       this.set(key, existing, ttlSeconds);
-      console.log(`🗑️ Removed match from cache: ${key} - ${itemId}`);
+      debugLog(`🗑️ Removed match from cache: ${key} - ${itemId}`);
     } else if (existing && existing.success && Array.isArray(existing.players)) {
       existing.players = existing.players.filter((item: any) => item.id !== itemId);
       this.set(key, existing, ttlSeconds);
-      console.log(`🗑️ Removed player from cache: ${key} - ${itemId}`);
+      debugLog(`🗑️ Removed player from cache: ${key} - ${itemId}`);
     }
   }
 
@@ -125,10 +138,10 @@ class SuperFastCache {
       const index = existing.players.findIndex((player: any) => player.id === newStats.playerId);
       if (index !== -1) {
         existing.players[index] = { ...existing.players[index], ...newStats };
-        console.log(`🔄 Updated leaderboard cache for player: ${newStats.playerId}`);
+        debugLog(`🔄 Updated leaderboard cache for player: ${newStats.playerId}`);
       } else {
         existing.players.unshift(newStats);
-        console.log(`➕ Added new player to leaderboard cache: ${newStats.playerId}`);
+        debugLog(`➕ Added new player to leaderboard cache: ${newStats.playerId}`);
       }
       this.set(key, existing, ttlSeconds);
     }
@@ -136,33 +149,44 @@ class SuperFastCache {
 
   // Clear specific cache patterns
   clearPattern(pattern: string) {
-    const keys = Object.keys(this.store);
-    keys.forEach(key => {
+    for (const key of Array.from(this.store.keys())) {
       if (key.includes(pattern)) {
-        delete this.store[key];
-        console.log(`🗑️ Cleared cache pattern: ${pattern} - ${key}`);
+        this.store.delete(key);
+        debugLog(`🗑️ Cleared cache pattern: ${pattern} - ${key}`);
       }
-    });
+    }
+  }
+
+  // Scoped invalidation: delete only keys matching the predicate.
+  clearWhere(predicate: (key: string) => boolean): number {
+    let count = 0;
+    for (const key of Array.from(this.store.keys())) {
+      if (predicate(key)) {
+        this.store.delete(key);
+        count++;
+      }
+    }
+    return count;
   }
 
   del(key: string) {
-    delete this.store[key];
-    console.log(`🗑️ Cleared cache: ${key}`);
+    this.store.delete(key);
+    debugLog(`🗑️ Cleared cache: ${key}`);
   }
 
   clear() {
-    this.store = {};
-    console.log('🗑️ Cleared all caches');
+    this.store.clear();
+    debugLog('🗑️ Cleared all caches');
   }
 
   // Get cache status for debugging
   getStatus() {
-    const keys = Object.keys(this.store);
+    const keys = Array.from(this.store.keys());
     const status: Record<string, any> = {};
     const now = Date.now();
     
     keys.forEach(key => {
-      const entry = this.store[key];
+      const entry = this.store.get(key);
       status[key] = {
         hasData: !!entry,
         hits: entry?.hits || 0,
@@ -181,7 +205,7 @@ class SuperFastCache {
     const overallHitRate = totalHits + totalMisses > 0 ? 
       ((totalHits / (totalHits + totalMisses)) * 100).toFixed(1) : '0';
     
-    console.log(`📊 Cache Stats - Entries: ${keys.length}, Hit Rate: ${overallHitRate}%`);
+    debugLog(`📊 Cache Stats - Entries: ${keys.length}, Hit Rate: ${overallHitRate}%`);
     
     return {
       entries: status,
@@ -196,20 +220,20 @@ class SuperFastCache {
 
   // Prewarm cache with frequently accessed data
   async prewarm(endpoints: Array<{ key: string; fetcher: () => Promise<any>; ttl?: number }>) {
-    console.log('🔥 Prewarming cache...');
+    debugLog('🔥 Prewarming cache...');
     const results = await Promise.allSettled(
       endpoints.map(async ({ key, fetcher, ttl = 900 }) => {
         try {
           const data = await fetcher();
           this.set(key, data, ttl);
-          console.log(`✅ Prewarmed: ${key}`);
+          debugLog(`✅ Prewarmed: ${key}`);
         } catch (error) {
           console.error(`❌ Failed to prewarm ${key}:`, error);
         }
       })
     );
     const successful = results.filter(r => r.status === 'fulfilled').length;
-    console.log(`🔥 Prewarm complete: ${successful}/${endpoints.length} successful`);
+    debugLog(`🔥 Prewarm complete: ${successful}/${endpoints.length} successful`);
   }
 }
 
