@@ -1,3 +1,4 @@
+import { debugLog } from '../utils/debugLog';
 import { Context } from 'koa';
 import models from '../models';
 import sequelize from '../config/database';
@@ -777,7 +778,7 @@ export const getTrophyRoom = async (ctx: Context) => {
   const leagueIdQ = typeof ctx.query?.leagueId === 'string' ? ctx.query.leagueId.trim() : '';
   const seasonIdQ = typeof ctx.query?.seasonId === 'string' ? ctx.query.seasonId.trim() : '';
 
-  console.log('🏆 [Trophy Room] Request:', {
+  debugLog('🏆 [Trophy Room] Request:', {
     userId,
     leagueId: leagueIdQ || 'all',
     seasonId: seasonIdQ || 'all'
@@ -980,7 +981,7 @@ export const getTrophyRoom = async (ctx: Context) => {
     const trCacheKey = `trophy_room_v2_${userId}_${leagueIdQ || 'all'}_${seasonIdQ || 'all'}`;
     const trCached = cache.get(trCacheKey);
     if (trCached) {
-      console.log('✅ [Trophy Room] Returning cached data');
+      debugLog('✅ [Trophy Room] Returning cached data');
       ctx.body = trCached;
       return;
     }
@@ -1086,7 +1087,7 @@ export const getTrophyRoom = async (ctx: Context) => {
         if (entry.winnerId) {
           const member = memberMap.get(String(entry.winnerId));
           if (!member || isGuestUserRecord(member)) {
-            console.log(`⚠️ [Trophy Room] Invaliding snapshot for season because winner ${entry.winnerId} is not a member or is guest.`);
+            debugLog(`⚠️ [Trophy Room] Invaliding snapshot for season because winner ${entry.winnerId} is not a member or is guest.`);
             return false;
           }
         }
@@ -1220,7 +1221,7 @@ export const getTrophyRoom = async (ctx: Context) => {
         const season = seasons.find((s: any) => String(s.id) === seasonIdQ) || null;
         currentSeasonRow = season;
         currentSeasonName = season?.name || `Season ${season?.seasonNumber || 1}`;
-        console.log(`🔍 [Trophy Room] Filtered ${matchesToUse.length} matches for season ${currentSeasonName}`);
+        debugLog(`🔍 [Trophy Room] Filtered ${matchesToUse.length} matches for season ${currentSeasonName}`);
       } else if (seasons.length > 0) {
         // Use active season if no specific season is selected
         const activeSeason = seasons.find((s: any) => s.isActive) || seasons[0];
@@ -1228,7 +1229,7 @@ export const getTrophyRoom = async (ctx: Context) => {
         currentSeasonId = String(activeSeason.id);
         currentSeasonName = activeSeason.name || `Season ${activeSeason.seasonNumber}`;
         matchesToUse = allMatches.filter((m: any) => String(m.seasonId) === currentSeasonId);
-        console.log(`🔍 [Trophy Room] Using active season ${currentSeasonName} with ${matchesToUse.length} matches`);
+        debugLog(`🔍 [Trophy Room] Using active season ${currentSeasonName} with ${matchesToUse.length} matches`);
       }
 
       // The date an award was actually achieved is the date the season was
@@ -1309,7 +1310,7 @@ export const getTrophyRoom = async (ctx: Context) => {
       })();
 
       if (!scopeCompleted) {
-        console.log(`[Trophy Room] Skip incomplete scope: league=${league.name}, season=${currentSeasonName || 'n/a'}, completed=${completedMatches}, maxGames=${scopedMaxGames}`);
+        debugLog(`[Trophy Room] Skip incomplete scope: league=${league.name}, season=${currentSeasonName || 'n/a'}, completed=${completedMatches}, maxGames=${scopedMaxGames}`);
         return;
       }
 
@@ -1550,7 +1551,7 @@ export const getTrophyRoom = async (ctx: Context) => {
       // Invalidate trophy room cache
       try {
         cache.clearPattern('trophy_room_v2_');
-        console.log('🧹 [Trophy Room] Invalidated trophy room cache.');
+        debugLog('🧹 [Trophy Room] Invalidated trophy room cache.');
       } catch (err) {
         console.error('Failed to clear trophy room cache:', err);
       }
