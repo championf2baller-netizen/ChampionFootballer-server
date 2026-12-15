@@ -9,6 +9,8 @@ interface Client {
 class RealtimeService {
   private clients: Map<string, Client> = new Map();
   private heartbeatTimer: NodeJS.Timeout | null = null;
+  private pending: Map<string, { event: string; payload: unknown }> = new Map();
+  private flushTimer: NodeJS.Timeout | null = null;
 
   addClient(res: ServerResponse): string {
     const id = uuidv4();
@@ -38,9 +40,29 @@ class RealtimeService {
 
   broadcast(event: string, payload: unknown) {
     if (this.clients.size === 0) return;
-    const line = `event: ${event}\n` + `data: ${JSON.stringify({ payload, ts: Date.now() })}\n\n`;
-    for (const { res } of this.clients.values()) {
-      this.sendRaw(res, line);
+    // Coalesce bursts: the same write often arrives twice (model hook +
+    // DB NOTIFY trigger) and bulk writes fire many events at once.
+    // Collapse to one event per entity per 300ms window, latest payload
+    // wins. Event names/payloads are unchanged for the frontend.
+    const p: any = payload && typeof payload === 'object' ? payload : {};
+    const entityKey = String(p.id || p.matchId || p.leagueId || p.playerId || '');
+    this.pending.set(`${event}:${entityKey}`, { event, payload });
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => this.flushPending(), 300);
+      if (typeof this.flushTimer.unref === 'function') this.flushTimer.unref();
+    }
+  }
+
+  private flushPending() {
+    this.flushTimer = null;
+    const batch = Array.from(this.pending.values());
+    this.pending.clear();
+    if (this.clients.size === 0) return;
+    for (const { event, payload } of batch) {
+      const line = `event: ${event}\n` + `data: ${JSON.stringify({ payload, ts: Date.now() })}\n\n`;
+      for (const { res } of this.clients.values()) {
+        this.sendRaw(res, line);
+      }
     }
   }
 
