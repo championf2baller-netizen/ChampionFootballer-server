@@ -629,6 +629,22 @@ export async function getPlayersWithoutStats(matchId: string): Promise<string[]>
 // Category helpers
 // ---------------------------------------------------------------------------
 
+
+/** User ids that already have a push-log row for this dedupe key (one query). */
+async function alreadySentUserIds(userIds: string[], dedupeKey: string): Promise<Set<string>> {
+  if (userIds.length === 0) return new Set();
+  try {
+    const rows = await PushNotificationLog.findAll({
+      where: { dedupe_key: dedupeKey, user_id: userIds } as any,
+      attributes: ['user_id'],
+    });
+    return new Set(rows.map((r: any) => String(r.user_id)));
+  } catch {
+    // On error, fall through to the per-user dedupe in deliverPush.
+    return new Set();
+  }
+}
+
 /** Match reminder to confirmed players (excludes availability = unavailable). */
 export async function notifyMatchReminder(match: PushMatch, kind: '24h' | '1h'): Promise<void> {
   try {
@@ -644,8 +660,13 @@ export async function notifyMatchReminder(match: PushMatch, kind: '24h' | '1h'):
     const unavailableIds = new Set(unavailable.map((a: any) => String(a.user_id)));
 
     const { title, body } = matchReminderCopy(match, kind);
+    // Skip players already reminded (scheduler re-runs every minute
+    // inside the window; previously each re-run did per-player
+    // preference + dedupe-insert queries for everyone).
+    const alreadySent = await alreadySentUserIds(playerIds, matchReminderDedupeKey(match, kind));
     for (const userId of playerIds) {
       if (unavailableIds.has(userId)) continue;
+      if (alreadySent.has(userId)) continue;
       await sendPushToUser(userId, {
         category: 'match_reminders',
         type: kind === '24h' ? 'match_reminder_24h' : 'match_reminder_1h',
@@ -675,7 +696,9 @@ export async function notifyStatsReminder(match: PushMatch, stage: 1 | 2): Promi
     if (playerIds.length === 0) return;
 
     const { title, body } = statsReminderCopy(match, stage);
+    const alreadySent = await alreadySentUserIds(playerIds, statsReminderDedupeKey(match.id, stage));
     for (const userId of playerIds) {
+      if (alreadySent.has(userId)) continue;
       await sendPushToUser(userId, {
         category: 'stats_reminders',
         type: 'stats_reminder',
