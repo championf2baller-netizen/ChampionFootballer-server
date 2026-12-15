@@ -170,8 +170,7 @@ const getLeagueXPMap = async (
     match_count: number | string;
   }>(xpQuery, { bind: [leagueId], type: QueryTypes.SELECT });
 
-  let leagueTotalXP = 0;
-  let leagueTotalAppearances = 0;
+  const nonZeroAvgValues: number[] = [];
 
   xpRows.forEach((row) => {
     const uid = String(row.user_id);
@@ -179,14 +178,15 @@ const getLeagueXPMap = async (
     const matchCount = Number(row.match_count) || 0;
     const avgVal = matchCount > 0 ? Math.floor(((totalXP / matchCount) + 1e-9) * 100) / 100 : 0;
     avgMap[uid] = avgVal;
-    leagueTotalXP += totalXP;
-    leagueTotalAppearances += matchCount;
+    if (avgVal > 0) {
+      nonZeroAvgValues.push(avgVal);
+    }
   });
 
-  // League average XP = total XP / total player-match appearances
   let leagueAvgXPValue = 0;
-  if (leagueTotalAppearances > 0) {
-    leagueAvgXPValue = Math.floor(((leagueTotalXP / leagueTotalAppearances) + 1e-9) * 100) / 100;
+  if (nonZeroAvgValues.length > 0) {
+    const sum = nonZeroAvgValues.reduce((a, b) => a + b, 0);
+    leagueAvgXPValue = Math.floor(((sum / nonZeroAvgValues.length) + 1e-9) * 100) / 100;
   }
 
   return { avgMap, leagueAvgXPValue };
@@ -3355,16 +3355,8 @@ export const getLeagueXP = async (ctx: Context) => {
       }
     }
 
-    // League average XP = total XP / total player-match appearances
-    const leagueTotalXP = Object.values(overallXpMap).reduce((sum, v) => sum + (Number(v) || 0), 0);
-    const leagueTotalAppearances = Object.values(overallMatchCountMap).reduce((sum, v) => sum + (Number(v) || 0), 0);
-    const leagueAvgXPValue = leagueTotalAppearances > 0
-      ? Math.floor(((leagueTotalXP / leagueTotalAppearances) + 1e-9) * 100) / 100
-      : 0;
-
     const payload = {
       success: true,
-      league_avg_xp: leagueAvgXPValue,
       xp: xpMap,
       avg: overallAvgMap, // ALWAYS overall league average across all seasons
       overall_xp: overallXpMap,
@@ -5834,9 +5826,9 @@ export const getLeaguePlayerAverages = async (ctx: Context) => {
         motmVotes: +(p.motmVotes / mc).toFixed(2),
         defensiveImpactVotes: +(p.defensiveImpactVotes / mc).toFixed(2),
         matches: p.matches,
-        expectedGoals: +(p.matchesWithGoals / mc).toFixed(2),
-        expectedAssists: +(p.matchesWithAssists / mc).toFixed(2),
-        expectedCleanSheets: +(p.matchesWithCleanSheets / mc).toFixed(2)
+        expectedGoals: +(p.goals / mc).toFixed(2),
+        expectedAssists: +(p.assists / mc).toFixed(2),
+        expectedCleanSheets: +(p.cleanSheets / mc).toFixed(2)
       };
       playersResult[uid] = avg;
       playerTotals[uid] = {
@@ -5879,12 +5871,13 @@ export const getLeaguePlayerAverages = async (ctx: Context) => {
         : +avg.toFixed(1);
     }
 
-    // Expected rates: share of appearances in which the player scored /
-    // assisted / kept a clean sheet (matchesWith* totals / appearances).
+    // Expected rates use the same definition as the career dashboard and
+    // the player's own xG/xA/xCS: total goals/assists/clean sheets per
+    // appearance (league total / total appearances).
     const expectedKeys = {
-      expectedGoals: 'matchesWithGoals',
-      expectedAssists: 'matchesWithAssists',
-      expectedCleanSheets: 'matchesWithCleanSheets'
+      expectedGoals: 'goals',
+      expectedAssists: 'assists',
+      expectedCleanSheets: 'cleanSheets'
     } as const;
 
     for (const [expKey, rawKey] of Object.entries(expectedKeys)) {
@@ -5939,10 +5932,9 @@ export const getLeaguePlayerAverages = async (ctx: Context) => {
     const sumMaxAssists = playerIds.reduce((sum, uid) => sum + (playerMaxAssistsMap[uid] || 0), 0);
     const sumMaxMotm = playerIds.reduce((sum, uid) => sum + (playerMaxMotmMap[uid] || 0), 0);
 
-    // Average best-single-match over players who actually played, not all seeded players
-    const leagueAvgMaxSingleGoals = activePlayerIds.length > 0 ? +(sumMaxGoals / activePlayerIds.length).toFixed(2) : 0;
-    const leagueAvgMaxSingleAssists = activePlayerIds.length > 0 ? +(sumMaxAssists / activePlayerIds.length).toFixed(2) : 0;
-    const leagueAvgMaxSingleMotm = activePlayerIds.length > 0 ? +(sumMaxMotm / activePlayerIds.length).toFixed(2) : 0;
+    const leagueAvgMaxSingleGoals = totalPlayers > 0 ? +(sumMaxGoals / totalPlayers).toFixed(2) : 0;
+    const leagueAvgMaxSingleAssists = totalPlayers > 0 ? +(sumMaxAssists / totalPlayers).toFixed(2) : 0;
+    const leagueAvgMaxSingleMotm = totalPlayers > 0 ? +(sumMaxMotm / totalPlayers).toFixed(2) : 0;
 
     // Fetch player wins directly from UserHomeMatches and UserAwayMatches (aligning with playerController logic)
     const [homeWinsRows, awayWinsRows] = await Promise.all([
