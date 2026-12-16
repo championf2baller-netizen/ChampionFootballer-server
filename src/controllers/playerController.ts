@@ -1689,42 +1689,48 @@ export const getCareerDashboard = async (ctx: Context) => {
     const leagueComparisonRows = [
       {
         metric: 'Goals',
-        yourTotal: played > 0 ? goals / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? goals / played : 0),
+        yourTotal: goals,
+        yourPerMatch: played > 0 ? goals / played : 0,
+        yourDisplay: formatStatDecimal(goals),
         leagueAverage: leagueAverage.goals,
         leagueDisplay: formatStatDecimal(leagueAverage.goals),
       },
       {
         metric: 'Assists',
-        yourTotal: played > 0 ? assists / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? assists / played : 0),
+        yourTotal: assists,
+        yourPerMatch: played > 0 ? assists / played : 0,
+        yourDisplay: formatStatDecimal(assists),
         leagueAverage: leagueAverage.assists,
         leagueDisplay: formatStatDecimal(leagueAverage.assists),
       },
       {
         metric: 'Clean Sheets',
-        yourTotal: played > 0 ? cleanSheets / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? cleanSheets / played : 0),
+        yourTotal: cleanSheets,
+        yourPerMatch: played > 0 ? cleanSheets / played : 0,
+        yourDisplay: formatStatDecimal(cleanSheets),
         leagueAverage: leagueAverage.cleanSheets,
         leagueDisplay: formatStatDecimal(leagueAverage.cleanSheets),
       },
       {
         metric: 'MOTM Votes',
-        yourTotal: played > 0 ? motmVotes / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? motmVotes / played : 0),
+        yourTotal: motmVotes,
+        yourPerMatch: played > 0 ? motmVotes / played : 0,
+        yourDisplay: formatStatDecimal(motmVotes),
         leagueAverage: leagueAverage.motmVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.motmVotes),
       },
       {
         metric: 'Defensive Impact Votes',
-        yourTotal: played > 0 ? defensiveImpactVotes / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? defensiveImpactVotes / played : 0),
+        yourTotal: defensiveImpactVotes,
+        yourPerMatch: played > 0 ? defensiveImpactVotes / played : 0,
+        yourDisplay: formatStatDecimal(defensiveImpactVotes),
         leagueAverage: leagueAverage.defensiveImpactVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.defensiveImpactVotes),
       },
       {
         metric: 'Game Contribution Index',
         yourTotal: yourStats.impactAvg,
+        yourPerMatch: yourStats.impactAvg,
         yourDisplay: `${Math.round(yourStats.impactAvg)}%`,
         leagueAverage: leagueAverage.impact,
         leagueDisplay: formatStatDecimal(leagueAverage.impact, '%'),
@@ -1735,6 +1741,7 @@ export const getCareerDashboard = async (ctx: Context) => {
       leagueComparisonRows.push({
         metric: 'Captains Performance',
         yourTotal: yourStats.captainWinRate,
+        yourPerMatch: yourStats.captainWinRate,
         yourDisplay: `${Math.round(yourStats.captainWinRate)}%`,
         leagueAverage: leagueAverage.winRate,
         leagueDisplay: `${Math.round(leagueAverage.winRate)}%`,
@@ -1752,6 +1759,7 @@ export const getCareerDashboard = async (ctx: Context) => {
         metric: '% Impact',
         rank: 1,
         yourTotal: yourStats.impactAvg,
+        perMatchValue: yourStats.impactAvg,
         yourDisplay: `${Math.round(yourStats.impactAvg)}%`,
         leagueAverage: leagueAverage.impact,
         leagueDisplay: `${formatStatDecimal(leagueAverage.impact)}%`,
@@ -1760,8 +1768,9 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Wins',
         rank: 2,
-        yourTotal: played > 0 ? wins / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? wins / played : 0),
+        yourTotal: wins,
+        perMatchValue: played > 0 ? wins / played : 0,
+        yourDisplay: formatStatDecimal(wins),
         leagueAverage: leagueAverage.wins,
         leagueDisplay: formatStatDecimal(leagueAverage.wins),
         qualified: leagueAverage.wins > 0 && (played > 0 ? wins / played : 0) >= 1.25 * leagueAverage.wins,
@@ -1770,6 +1779,7 @@ export const getCareerDashboard = async (ctx: Context) => {
         metric: 'Captains Performance',
         rank: 3,
         yourTotal: captainWinsCount,
+        perMatchValue: captainWinsCount,
         yourDisplay: String(captainWinsCount),
         leagueAverage: averageCaptainWins,
         leagueDisplay: formatStatDecimal(averageCaptainWins),
@@ -1778,8 +1788,9 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Frequent Top Performer',
         rank: 4,
-        yourTotal: played > 0 ? motmVotes / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? motmVotes / played : 0),
+        yourTotal: motmVotes,
+        perMatchValue: played > 0 ? motmVotes / played : 0,
+        yourDisplay: formatStatDecimal(motmVotes),
         leagueAverage: leagueAverage.motmVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.motmVotes),
         qualified: leagueAverage.motmVotes > 0 && (played > 0 ? motmVotes / played : 0) >= 1.25 * leagueAverage.motmVotes,
@@ -1787,8 +1798,9 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Individual Brilliances',
         rank: 5,
-        yourTotal: played > 0 ? defensiveImpactVotes / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? defensiveImpactVotes / played : 0),
+        yourTotal: defensiveImpactVotes,
+        perMatchValue: played > 0 ? defensiveImpactVotes / played : 0,
+        yourDisplay: formatStatDecimal(defensiveImpactVotes),
         leagueAverage: leagueAverage.defensiveImpactVotes,
         leagueDisplay: formatStatDecimal(leagueAverage.defensiveImpactVotes),
         qualified: defensiveImpactVotes > 3 || (leagueAverage.defensiveImpactVotes > 0 && (played > 0 ? defensiveImpactVotes / played : 0) >= 1.25 * leagueAverage.defensiveImpactVotes),
@@ -1796,8 +1808,9 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Clean Sheet',
         rank: 6,
-        yourTotal: played > 0 ? cleanSheets / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? cleanSheets / played : 0),
+        yourTotal: cleanSheets,
+        perMatchValue: played > 0 ? cleanSheets / played : 0,
+        yourDisplay: formatStatDecimal(cleanSheets),
         leagueAverage: leagueAverage.cleanSheets,
         leagueDisplay: formatStatDecimal(leagueAverage.cleanSheets),
         qualified: cleanSheets > 0 && (leagueAverage.cleanSheets > 0 ? (played > 0 ? cleanSheets / played : 0) >= 1.25 * leagueAverage.cleanSheets : true),
@@ -1805,8 +1818,9 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Goals',
         rank: 7,
-        yourTotal: played > 0 ? goals / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? goals / played : 0),
+        yourTotal: goals,
+        perMatchValue: played > 0 ? goals / played : 0,
+        yourDisplay: formatStatDecimal(goals),
         leagueAverage: leagueAverage.goals,
         leagueDisplay: formatStatDecimal(leagueAverage.goals),
         qualified: goals > 0 && (leagueAverage.goals > 0 ? (played > 0 ? goals / played : 0) >= 1.25 * leagueAverage.goals : true),
@@ -1814,16 +1828,17 @@ export const getCareerDashboard = async (ctx: Context) => {
       {
         metric: 'Assist',
         rank: 7,
-        yourTotal: played > 0 ? assists / played : 0,
-        yourDisplay: formatStatDecimal(played > 0 ? assists / played : 0),
+        yourTotal: assists,
+        perMatchValue: played > 0 ? assists / played : 0,
+        yourDisplay: formatStatDecimal(assists),
         leagueAverage: leagueAverage.assists,
         leagueDisplay: formatStatDecimal(leagueAverage.assists),
         qualified: assists > 0 && (leagueAverage.assists > 0 ? (played > 0 ? assists / played : 0) >= 1.25 * leagueAverage.assists : true),
       },
     ].map((s) => ({
       ...s,
-      ratio: getStrengthRatio(Number(s.yourTotal || 0), Number(s.leagueAverage || 0)),
-      aboveAverage: Number(s.yourTotal || 0) > 0 && (Number(s.leagueAverage || 0) > 0 ? Number(s.yourTotal || 0) > Number(s.leagueAverage || 0) : true),
+      ratio: getStrengthRatio(Number((s as any).perMatchValue ?? s.yourTotal ?? 0), Number(s.leagueAverage || 0)),
+      aboveAverage: Number((s as any).perMatchValue ?? s.yourTotal ?? 0) > 0 && (Number(s.leagueAverage || 0) > 0 ? Number((s as any).perMatchValue ?? s.yourTotal ?? 0) > Number(s.leagueAverage || 0) : true),
     }));
 
     const compareStrengths = (a: (typeof rawStrengthCandidates)[number], b: (typeof rawStrengthCandidates)[number]) => {
@@ -1915,7 +1930,7 @@ export const getCareerDashboard = async (ctx: Context) => {
       });
 
       const rowsWithGap = comparableRows.map((row) => {
-        const gap = Number(row.leagueAverage) - Number(row.yourTotal);
+        const gap = Number(row.leagueAverage) - Number((row as any).yourPerMatch ?? row.yourTotal);
         const isPct = row.metric.includes('%') || row.metric === 'Captains Performance';
         const gapRatio = isPct ? gap / 100 : gap / Math.max(Math.abs(Number(row.leagueAverage)), 1);
         return { row, gap, gapRatio };
