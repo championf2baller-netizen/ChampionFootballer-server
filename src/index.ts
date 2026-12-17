@@ -306,7 +306,21 @@ app.use(async (ctx, next) => {
     const status = authErr.status || 500;
     
     if (status === 401) {
-      console.warn(`[Auth Warning] 401 Unauthorized: ${authErr.message || 'No message'} - ${ctx.method} ${ctx.path}`);
+      // Identify the caller (app vs website tab) and token age without
+      // logging the token itself.
+      const ua = String(ctx.request.header['user-agent'] || 'unknown').slice(0, 80);
+      let tokenInfo = '';
+      try {
+        const authHeader = String(ctx.request.header.authorization || '');
+        const rawToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+        const parts = rawToken.split('.');
+        if (parts.length === 3) {
+          const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+          if (payload?.exp) tokenInfo = ` tokenExp=${new Date(Number(payload.exp) * 1000).toISOString()}`;
+          if (payload?.userId) tokenInfo += ` user=${payload.userId}`;
+        }
+      } catch { /* ignore malformed token */ }
+      console.warn(`[Auth Warning] 401 Unauthorized: ${authErr.message || 'No message'} - ${ctx.method} ${ctx.path} ua="${ua}"${tokenInfo}`);
     } else {
       console.error('Request error:', error);
     }
