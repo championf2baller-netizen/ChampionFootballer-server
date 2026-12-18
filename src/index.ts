@@ -2,6 +2,10 @@
 // Dependencies: server
 import Koa from "koa"
 const app = new Koa()
+// Throttle repeated 401 warnings: an expired-token client polls every
+// minute forever, which floods the logs. Log each user+path once per
+// 5 minutes and report how many repeats were suppressed.
+const authWarningLog = new Map<string, { last: number; suppressed: number }>();
 // Trust reverse-proxy headers (x-forwarded-*) so ctx.protocol/ctx.secure are
 // correct in production behind Nginx/PM2/Cloud load balancers.
 app.proxy = true
@@ -320,7 +324,19 @@ app.use(async (ctx, next) => {
           if (payload?.userId) tokenInfo += ` user=${payload.userId}`;
         }
       } catch { /* ignore malformed token */ }
-      console.warn(`[Auth Warning] 401 Unauthorized: ${authErr.message || 'No message'} - ${ctx.method} ${ctx.path} ua="${ua}"${tokenInfo}`);
+      const warnKey = `${ctx.method} ${ctx.path}${tokenInfo}`;
+      const nowMs = Date.now();
+      const prev = authWarningLog.get(warnKey);
+      if (!prev || nowMs - prev.last >= 5 * 60 * 1000) {
+        const suppressedNote = prev && prev.suppressed > 0 ? ` (+${prev.suppressed} repeats suppressed)` : '';
+        console.warn(`[Auth Warning] 401 Unauthorized: ${authErr.message || 'No message'} - ${ctx.method} ${ctx.path} ua="${ua}"${tokenInfo}${suppressedNote}`);
+        authWarningLog.set(warnKey, { last: nowMs, suppressed: 0 });
+        if (authWarningLog.size > 500) {
+          for (const [k, v] of authWarningLog) if (nowMs - v.last >= 5 * 60 * 1000) authWarningLog.delete(k);
+        }
+      } else {
+        prev.suppressed += 1;
+      }
     } else {
       console.error('Request error:', error);
     }
