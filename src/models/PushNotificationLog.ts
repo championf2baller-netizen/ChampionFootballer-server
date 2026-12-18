@@ -10,11 +10,12 @@ export interface PushNotificationLogAttributes {
   title: string;
   body: string;
   created_at: Date;
+  delivered_at?: Date | null;
 }
 
 type PushNotificationLogCreationAttributes = Optional<
   PushNotificationLogAttributes,
-  'id' | 'match_id' | 'created_at'
+  'id' | 'match_id' | 'created_at' | 'delivered_at'
 >;
 
 /**
@@ -37,6 +38,7 @@ export class PushNotificationLog
   public title!: string;
   public body!: string;
   public created_at!: Date;
+  public delivered_at?: Date | null;
 
   static initModel(sequelizeInstance: Sequelize) {
     PushNotificationLog.init(
@@ -78,6 +80,11 @@ export class PushNotificationLog
           type: DataTypes.DATE,
           allowNull: false,
           defaultValue: DataTypes.NOW,
+        },
+        delivered_at: {
+          type: DataTypes.DATE,
+          allowNull: true,
+          defaultValue: null,
         },
       },
       {
