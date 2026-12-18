@@ -358,6 +358,7 @@ async function deliverPush(
   options: { createInAppRow: boolean }
 ): Promise<boolean> {
   try {
+    await ensureDeliveredColumn().catch(() => undefined);
     // Dedupe first: if this row already exists, we have sent before.
     try {
       await PushNotificationLog.create({
@@ -600,7 +601,7 @@ let mirrorSweepRunning = false;
  */
 let deliveredColumnEnsured = false;
 
-async function ensureDeliveredColumn(): Promise<void> {
+export async function ensureDeliveredColumn(): Promise<void> {
   if (deliveredColumnEnsured) return;
   await sequelize.query(
     `ALTER TABLE push_notification_log ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ`
@@ -708,7 +709,7 @@ let mirrorSweepStarted = false;
 export function startPushMirrorSweep(): void {
   if (mirrorSweepStarted) return;
   mirrorSweepStarted = true;
-  setTimeout(() => { void sweepUnpushedInAppNotifications(); }, 15000);
+  void sweepUnpushedInAppNotifications();
   setInterval(() => { void sweepUnpushedInAppNotifications(); }, 60000);
   console.log('[Push] Alerts-to-push mirror sweep started (every 60s)');
 }
