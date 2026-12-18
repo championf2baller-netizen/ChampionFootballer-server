@@ -471,6 +471,12 @@ async function deliverPush(
     console.log(
       `[Push] Sent ${payload.type} to user ${userId}: ${response.successCount} ok, ${response.failureCount} failed`
     );
+    if ((response.successCount || 0) > 0) {
+      await PushNotificationLog.update(
+        { delivered_at: new Date() } as any,
+        { where: { user_id: userId, dedupe_key: payload.dedupeKey } }
+      ).catch(() => undefined);
+    }
     if ((response.successCount || 0) === 0) {
       if (!options.createInAppRow) {
         await PushNotificationLog.destroy({
@@ -592,10 +598,86 @@ let mirrorSweepRunning = false;
  * run repeatedly; notifications older than 24h are left alone so old
  * alerts never arrive as surprise pushes.
  */
+let deliveredColumnEnsured = false;
+
+async function ensureDeliveredColumn(): Promise<void> {
+  if (deliveredColumnEnsured) return;
+  await sequelize.query(
+    `ALTER TABLE push_notification_log ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ`
+  );
+  deliveredColumnEnsured = true;
+}
+
+/**
+ * Retry pushes whose log row exists but which never actually reached
+ * a device (created before the dedupe-release fix, while Firebase was
+ * unconfigured, or before the user registered a device). Only rows
+ * from the last 24h whose user now has a registered device are
+ * retried, using the stored title/body; success stamps delivered_at
+ * so each is retried until delivered, then never again.
+ */
+async function retryUndeliveredPushes(): Promise<void> {
+  const messaging = getMessagingClient();
+  if (!messaging) return;
+  const rows = (await sequelize.query(
+    `SELECT l.id, l.user_id, l.category, l.type, l.dedupe_key, l.match_id, l.title, l.body
+       FROM push_notification_log l
+      WHERE l.delivered_at IS NULL
+        AND l.created_at >= NOW() - INTERVAL '24 hours'
+        AND EXISTS (SELECT 1 FROM device_tokens d WHERE d.user_id = l.user_id)
+      ORDER BY l.created_at ASC
+      LIMIT 50`,
+    { type: QueryTypes.SELECT }
+  )) as Array<any>;
+  for (const row of rows) {
+    try {
+      const devices = await DeviceToken.findAll({
+        where: { user_id: row.user_id },
+        attributes: ['token'],
+      });
+      if (devices.length === 0) continue;
+      const response = await messaging.sendEachForMulticast({
+        tokens: devices.map((d: any) => d.token),
+        notification: { title: row.title, body: row.body },
+        data: {
+          category: String(row.category || 'general'),
+          type: String(row.type || 'GENERAL'),
+          screen: row.match_id ? 'match' : 'home',
+          matchId: row.match_id ? String(row.match_id) : '',
+          leagueId: '',
+          url: row.match_id ? `/match/${row.match_id}` : '/home',
+        },
+        android: {
+          priority: 'high',
+          notification: { channelId: String(row.category || 'general') },
+        },
+        apns: { payload: { aps: { sound: 'default' } } },
+      });
+      console.log(
+        `[Push] Retry ${row.type} to user ${row.user_id}: ${response.successCount} ok, ${response.failureCount} failed`
+      );
+      if ((response.successCount || 0) > 0) {
+        await PushNotificationLog.update(
+          { delivered_at: new Date() } as any,
+          { where: { id: row.id } }
+        ).catch(() => undefined);
+      }
+    } catch (err) {
+      console.error(`[Push] Retry failed for log ${row.id}:`, err);
+    }
+  }
+}
+
 export async function sweepUnpushedInAppNotifications(): Promise<void> {
   if (mirrorSweepRunning) return;
   mirrorSweepRunning = true;
   try {
+    await ensureDeliveredColumn().catch((err) =>
+      console.error('[Push] delivered_at column ensure failed:', err)
+    );
+    await retryUndeliveredPushes().catch((err) =>
+      console.error('[Push] Undelivered retry failed:', err)
+    );
     const rows = (await sequelize.query(
       `SELECT n.id, n.user_id, n.type, n.title, n.body, n.meta
          FROM notifications n
