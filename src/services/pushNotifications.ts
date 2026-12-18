@@ -418,14 +418,26 @@ async function deliverPush(
       attributes: ['token'],
     });
     if (devices.length === 0) {
-      console.log(`[Push] No registered devices for user ${userId} (${payload.type}); skipping`);
-      return true;
+      // Do NOT consume the dedupe key: the user may register a device
+      // later, and the mirror sweep must be able to retry this push.
+      if (!options.createInAppRow) {
+        await PushNotificationLog.destroy({
+          where: { user_id: userId, dedupe_key: payload.dedupeKey },
+        }).catch(() => undefined);
+      }
+      console.log(`[Push] No registered devices for user ${userId} (${payload.type}); will retry when a device registers`);
+      return false;
     }
 
     const messaging = getMessagingClient();
     if (!messaging) {
-      console.warn(`[Push] Firebase not configured; cannot send ${payload.type} to user ${userId}`);
-      return true;
+      if (!options.createInAppRow) {
+        await PushNotificationLog.destroy({
+          where: { user_id: userId, dedupe_key: payload.dedupeKey },
+        }).catch(() => undefined);
+      }
+      console.warn(`[Push] Firebase not configured; cannot send ${payload.type} to user ${userId}; will retry once configured`);
+      return false;
     }
 
     const tokens = devices.map((d: any) => d.token);
@@ -459,6 +471,14 @@ async function deliverPush(
     console.log(
       `[Push] Sent ${payload.type} to user ${userId}: ${response.successCount} ok, ${response.failureCount} failed`
     );
+    if ((response.successCount || 0) === 0) {
+      if (!options.createInAppRow) {
+        await PushNotificationLog.destroy({
+          where: { user_id: userId, dedupe_key: payload.dedupeKey },
+        }).catch(() => undefined);
+      }
+      console.warn(`[Push] All FCM sends failed for user ${userId} (${payload.type}); dedupe released for retry`);
+    }
     if (deadTokens.length > 0) {
       await DeviceToken.destroy({ where: { token: deadTokens } });
     }
@@ -560,6 +580,55 @@ export function pushForInAppNotification(notification: InAppNotificationLike): v
   } catch (err) {
     console.error('[Push] pushForInAppNotification failed:', err);
   }
+}
+
+let mirrorSweepRunning = false;
+
+/**
+ * Safety net for the Alerts->push mirror: every minute, find recent
+ * in-app notifications that have no push log entry yet (hook missed,
+ * Firebase was unconfigured, user had no device at the time, or the
+ * FCM send failed) and push them now. Dedupe keys make this safe to
+ * run repeatedly; notifications older than 24h are left alone so old
+ * alerts never arrive as surprise pushes.
+ */
+export async function sweepUnpushedInAppNotifications(): Promise<void> {
+  if (mirrorSweepRunning) return;
+  mirrorSweepRunning = true;
+  try {
+    const rows = (await sequelize.query(
+      `SELECT n.id, n.user_id, n.type, n.title, n.body, n.meta
+         FROM notifications n
+         LEFT JOIN push_notification_log l
+           ON l.user_id = n.user_id AND l.dedupe_key = 'inapp:' || n.id::text
+        WHERE n.user_id IS NOT NULL
+          AND n.created_at >= NOW() - INTERVAL '24 hours'
+          AND COALESCE(n.meta->>'pushSent', '') <> 'true'
+          AND l.id IS NULL
+        ORDER BY n.created_at ASC
+        LIMIT 50`,
+      { type: QueryTypes.SELECT }
+    )) as Array<InAppNotificationLike>;
+    if (rows.length > 0) {
+      console.log(`[Push] Mirror sweep: ${rows.length} Alerts notification(s) without push; sending now`);
+      rows.forEach((row) => pushForInAppNotification(row));
+    }
+  } catch (err) {
+    console.error('[Push] Mirror sweep failed:', err);
+  } finally {
+    mirrorSweepRunning = false;
+  }
+}
+
+let mirrorSweepStarted = false;
+
+/** Start the 60s mirror sweep (idempotent). */
+export function startPushMirrorSweep(): void {
+  if (mirrorSweepStarted) return;
+  mirrorSweepStarted = true;
+  setTimeout(() => { void sweepUnpushedInAppNotifications(); }, 15000);
+  setInterval(() => { void sweepUnpushedInAppNotifications(); }, 60000);
+  console.log('[Push] Alerts-to-push mirror sweep started (every 60s)');
 }
 
 let inAppHookRegistered = false;
