@@ -38,7 +38,7 @@ import socialRoutes from './routes/auth/social';
 import cacheMiddleware from './middleware/memoryCache';
 import compressionMiddleware from './middleware/compression';
 import { startMatchEndScheduler } from './services/matchScheduler';
-import { initInAppNotificationPushHook, startPushMirrorSweep } from './services/pushNotifications';
+import { ensureDeliveredColumn, initInAppNotificationPushHook, startPushMirrorSweep } from './services/pushNotifications';
 import { startDbEventBridge } from './services/dbEvents';
 import { IS_PRODUCTION, NODE_ENV } from './config/env';
 
@@ -600,8 +600,12 @@ initializeDatabase().then(async () => {
 
     // Mirror every in-app (Alerts) notification to a mobile push
     try {
-      initInAppNotificationPushHook();
-      startPushMirrorSweep();
+      void ensureDeliveredColumn()
+        .catch((colErr) => console.error('[Push] delivered_at column ensure failed:', colErr))
+        .finally(() => {
+          initInAppNotificationPushHook();
+          startPushMirrorSweep();
+        });
     } catch (hookErr) {
       console.error('❌ Failed to register in-app notification push hook:', hookErr);
     }
